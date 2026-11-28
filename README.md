@@ -4,7 +4,7 @@
 > The NexPDF engine it calls is proprietary and distributed separately as binaries; viewing works
 > without a key, and every other feature needs a NexPDF license key. The engine for each release is
 > attached to this repository's [Releases](../../releases). Synced from the NexPDF source tree at
-> commit `1fafee2`.
+> commit `6b89202`.
 
 
 The NexPDF SDK for Swift on iOS 15+ and macOS 13+. The Rust core ships as `NexPdfCore.xcframework` (a static library plus `nexpdf.h`, exposed to Swift as the `CNexPdf` module). The package has two products. `NexPdf` is the API: every function of the C SDK is a method of `NexPdfDocument` or `NexPdf`, generated from `nexpdf.h`, with the same JSON options as the other SDKs. `NexPdfUI` is the ready-made SwiftUI reader, iOS only, configured with the shared UI configuration.

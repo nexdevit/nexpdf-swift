@@ -2,7 +2,7 @@
 # Build the core first: scripts/build-ios-xcframework.sh (it copies NexPdfCore.xcframework here).
 Pod::Spec.new do |s|
   s.name          = "NexPdf"
-  s.version       = "0.1.0"
+  s.version       = "1.0.0"
   s.summary       = "NexPDF core for iOS: view, annotate, fill forms, sign, redact, OCR and convert PDFs"
   s.license       = { :type => "Commercial" }
   s.authors       = "NexPDF"

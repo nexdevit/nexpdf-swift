@@ -1,7 +1,7 @@
 # The ready-made reader UI (SwiftUI), configured with sdks/ui-config/schema.json.
 Pod::Spec.new do |s|
   s.name          = "NexPdfUI"
-  s.version       = "0.1.0"
+  s.version       = "1.0.0"
   s.summary       = "NexPDF reader UI for iOS, customised with the shared NexPDF UI configuration"
   s.license       = { :type => "Commercial" }
   s.authors       = "NexPDF"

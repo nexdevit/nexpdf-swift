@@ -3,7 +3,7 @@ import XCTest
 
 final class NexPdfTests: XCTestCase {
     func testViewingWithoutLicenseAndGatedCalls() throws {
-        XCTAssertTrue(NexPdf.version.hasPrefix("0."))
+        XCTAssertFalse(NexPdf.version.isEmpty)
         guard NexPdf.licenseStatus["state"] as? String == "unlicensed" else { throw XCTSkip("a license is active") }
         // Converting needs a license: a clear, typed error.
         XCTAssertThrowsError(try NexPdfDocument.fromHtml(html: "<p>x</p>")) { e in
