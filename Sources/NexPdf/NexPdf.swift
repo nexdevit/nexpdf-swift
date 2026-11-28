@@ -96,11 +96,13 @@ public final class NexPdfDocument {
 
     deinit { nexpdf_free(handle) }
 
-    /// Opens a PDF, or converts a Word / Excel / PowerPoint file, from bytes.
+    /// Opens a PDF, or converts a Word / Excel / PowerPoint file, an EPUB / FictionBook / XPS book or a
+    /// CBZ comic, from bytes.
     public static func open(data: Data, password: String? = nil) throws -> NexPdfDocument {
         NexPdf.prepare()
         let bytes = [UInt8](data)
-        if bytes.starts(with: [0x50, 0x4B, 0x03, 0x04]) { return try adopt(nexpdf_open_office(bytes, bytes.count)) }
+        if ZipKind.isEbook(bytes) { return try adopt(nexpdf_open_ebook(bytes, bytes.count)) }
+        if ZipKind.isZip(bytes) { return try adopt(nexpdf_open_office(bytes, bytes.count)) }
         if let password { return try adopt(nexpdf_open_bytes_with_password(bytes, bytes.count, password)) }
         return try adopt(nexpdf_open_bytes(bytes, bytes.count))
     }
