@@ -127,7 +127,7 @@ struct SavedSignature: Codable, Identifiable, Equatable {
 /// (NexPDF documents are not thread-safe); the UI only touches published state.
 @MainActor
 final class DocModel: ObservableObject {
-    let queue = DispatchQueue(label: "com.nexpdf.demo.doc", qos: .userInitiated)
+    let queue = DispatchQueue(label: "com.nexdevit.nexpdf.demo.doc", qos: .userInitiated)
     private(set) var doc: NexPdfDocument?
 
     @Published var name = "NexPDF.pdf"
