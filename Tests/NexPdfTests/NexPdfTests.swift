@@ -12,8 +12,10 @@ final class NexPdfTests: XCTestCase {
     }
 
     func testLicensedRoundTrip() throws {
-        guard let path = ProcessInfo.processInfo.environment["NEXPDF_LICENSE"] else { throw XCTSkip("set NEXPDF_LICENSE (macos key)") }
-        try NexPdf.activateLicense(String(contentsOfFile: path, encoding: .utf8), appId: ProcessInfo.processInfo.environment["NEXPDF_APP_ID"] ?? "nexpdf-swift-tests")
+        let env = ProcessInfo.processInfo.environment
+        // A macos key by default; NEXPDF_PLATFORM names another (e.g. "server" for the trial key).
+        guard let path = env["NEXPDF_LICENSE"] else { throw XCTSkip("set NEXPDF_LICENSE (macos key, or NEXPDF_PLATFORM)") }
+        try NexPdf.activateLicense(String(contentsOfFile: path, encoding: .utf8), appId: env["NEXPDF_APP_ID"] ?? "nexpdf-swift-tests", platform: env["NEXPDF_PLATFORM"])
         let doc = try NexPdfDocument.fromHtml(html: "<h1>Relatório</h1><p>Vendas cresceram.</p>")
         XCTAssertEqual(doc.pages, 1)
         XCTAssertTrue(try doc.extractPageText(pageIndex: 0).contains("Vendas"))

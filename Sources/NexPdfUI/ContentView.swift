@@ -12,15 +12,18 @@ enum SheetKind: Identifiable {
     case note(page: Int, rect: CGRect, existing: PdfBox?)
     case freeText(page: Int, rect: CGRect, kind: String)
     case annotStyle
-    case share([URL])
+    case share(ShareItem)
+    /// "Add signature" for the signature field with this name.
+    case fieldSignature(String)
 
     var id: String {
         switch self {
+        case .fieldSignature(let name): return "fsig" + name
         case .reflow: return "reflow"
         case .textEdit(let p, let b, _): return "text\(p)\(b.id)"
         case .note(let p, let r, _): return "note\(p)\(r)"
         case .freeText(let p, let r, _): return "ft\(p)\(r)"
-        case .share(let u): return "share\(u)"
+        case .share(let item): return "share\(item.id)"
         default: return String(describing: self)
         }
     }
@@ -45,8 +48,22 @@ struct ContentView: View {
     var initialDocument: Data? = nil
     var initialName = "document.pdf"
     var controller: NexPdfReaderController? = nil
-    @StateObject var model = DocModel()
-    @ObservedObject var ui = NexUI.shared
+    @StateObject var model: DocModel
+    @ObservedObject var ui: NexUI
+
+    init(ui: NexUI, initialDocument: Data? = nil, initialName: String = "document.pdf", controller: NexPdfReaderController? = nil) {
+        self.ui = ui
+        self.initialDocument = initialDocument
+        self.initialName = initialName
+        self.controller = controller
+        _model = StateObject(wrappedValue: DocModel(ui: ui))
+        _recovery = SceneStorage(wrappedValue: "", "nexpdf.reader.recovery." + initialName)
+    }
+    /// The edited document to bring back when the scene is restored after the system ended the
+    /// process (`DocModel.Recovery`; the file is written when the app goes to the background).
+    /// Restored by SwiftUI scenes; in a UIKit host it lasts as long as the view.
+    @SceneStorage private var recovery: String
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) var sizeClass
     @State var sheet: SheetKind?
     @State var confirm: Confirm?
@@ -55,7 +72,7 @@ struct ContentView: View {
     @State var importTypes: [UTType] = [.pdf]
     @State var searching = false
     @State var query = ""
-    @State var passwordFor: (Data, String)?
+    @State var passwordFor: (Data, String, DocModel.Recovery?)?
     /// Text (0) or regular-expression (1) prompt of Find & redact.
     @State var redactPrompt: Int32?
     @State var redactQuery = ""
@@ -98,7 +115,7 @@ struct ContentView: View {
             }
         }
         .overlay(busyOverlay)
-        .sheet(item: $sheet) { s in sheetView(s).accentColor(ui.accent).preferredColorScheme(ui.colorScheme) }
+        .sheet(item: $sheet) { s in sheetView(s).environment(\.nexUI, ui).accentColor(ui.accent).preferredColorScheme(ui.colorScheme) }
         .fileImporter(isPresented: $importing, allowedContentTypes: importTypes) { result in
             guard case .success(let url) = result else { return }
             let scoped = url.startAccessingSecurityScopedResource()
@@ -122,13 +139,32 @@ struct ContentView: View {
         .alert(t("pw_title"), isPresented: Binding(get: { passwordFor != nil }, set: { if !$0 { passwordFor = nil } })) {
             SecureField(t("password"), text: $password)
             Button(t("pw_open")) { retryPassword() }
-            Button(t("cancel"), role: .cancel) { password = "" }
+            Button(t("cancel"), role: .cancel) {
+                password = ""
+                // Not unlocking the recovery copy: show the document the reader was given.
+                if passwordFor?.2 != nil, !model.hasDocument {
+                    passwordFor = nil
+                    DispatchQueue.main.async { openInitial() }
+                }
+            }
         } message: {
             Text(passwordWrong ? t("pw_wrong") : t("pw_msg", passwordFor?.1 ?? ""))
         }
         .onAppear {
             controller?.model = model
-            if let d = initialDocument, !model.hasDocument { open(d, initialName) } else { openSample() }
+            guard !model.hasDocument else { return }
+            if let r = DocModel.Recovery(recovery) {
+                Task {
+                    if let d = await DocModel.recoveryData(r) { open(d, r.name, restored: r) } else { openInitial() }
+                }
+            } else {
+                openInitial()
+            }
+        }
+        // Keeps what the scene stores up to date before it is saved (it is, on the way to the background).
+        .onChange(of: scenePhase) { phase in if phase != .active { recovery = model.recoveryInfo } }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            recovery = model.recoveryInfo
         }
         .onChange(of: ui.config) { _ in model.applyConfig() }
         .onOpenURL { url in
@@ -138,6 +174,25 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .nexContentTapped)) { n in
             if let (page, block) = n.object as? (Int, PdfBox) { sheet = .textEdit(page: page, block: block, isNew: false) }
+        }
+        .onReceive(model.$shareItem) { item in
+            guard let item else { return }
+            model.shareItem = nil
+            // Lets a sheet that has just been dismissed (its action started the job) finish closing.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { present(.share(item)) }
+        }
+        .onReceive(model.$signatureRequest) { name in
+            guard let name else { return }
+            model.signatureRequest = nil
+            present(.fieldSignature(name))
+        }
+    }
+
+    /// Shows the picture from "Add signature" in the signature field `name` (not a digital signature).
+    func applyFieldSignature(_ name: String, _ px: SignaturePixels) {
+        guard let f = model.formFields.first(where: { $0.name == name }) else { return }
+        model.setSignatureAppearance(f, rgba: px.rgba, width: px.width, height: px.height) { ok in
+            if ok { model.flash(t("sig_added")) }
         }
     }
 
@@ -195,7 +250,7 @@ struct ContentView: View {
     }
 
     func customTapped(_ id: String) {
-        NexUI.shared.emit(.customItemTapped, ["id": id, "mode": model.mode.rawValue, "page": model.currentPage + 1])
+        ui.emit(.customItemTapped, ["id": id, "mode": model.mode.rawValue, "page": model.currentPage + 1])
     }
 
     func iconButton(_ icon: String, _ label: String, enabled: Bool, _ action: @escaping () -> Void) -> some View {
@@ -241,7 +296,21 @@ struct ContentView: View {
     }
 
     @ViewBuilder var busyOverlay: some View {
-        if let label = model.busy {
+        if let label = model.busy, !model.busyBlocking {
+            // Work on a private copy (an export): the reader stays usable.
+            VStack {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(label).font(.footnote)
+                }
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .background(Capsule().fill(Color(UIColor.secondarySystemBackground)))
+                .padding(.top, 52)
+                Spacer()
+            }
+            .allowsHitTesting(false)
+            .accessibilityIdentifier("busyBadge")
+        } else if let label = model.busy {
             ZStack {
                 Color.black.opacity(0.25).ignoresSafeArea()
                 VStack(spacing: 12) {
@@ -266,33 +335,42 @@ struct ContentView: View {
 
     // MARK: opening
 
+    func openInitial() {
+        recovery = ""
+        if let d = initialDocument { open(d, initialName) } else { openSample() }
+    }
+
     func openSample() {
         guard !model.hasDocument, let url = Bundle.main.url(forResource: "sample", withExtension: "pdf"),
               let d = try? Data(contentsOf: url) else { return }
         open(d, "sample.pdf")
     }
 
-    func open(_ data: Data, _ name: String, password: String? = nil) {
-        do {
-            try model.open(data: data, name: name, password: password)
-            passwordFor = nil
-            self.password = ""
-            passwordWrong = false
-            if !NexPdf.isLicensed("viewer") { model.flash(t("license_missing")) }
-        } catch DocModel.OpenError.passwordNeeded {
-            passwordWrong = password != nil
-            passwordFor = (data, name)
-        } catch {
-            model.flash(t(name.lowercased().hasSuffix(".pdf") ? "open_failed" : "office_failed"))
+    /// `restored`: a recovery copy (see `recovery`); a password-protected one asks again.
+    func open(_ data: Data, _ name: String, password: String? = nil, restored: DocModel.Recovery? = nil) {
+        Task {
+            do {
+                try await model.open(data: data, name: name, password: password, restored: restored)
+                recovery = model.recoveryInfo
+                passwordFor = nil
+                self.password = ""
+                passwordWrong = false
+                if !NexPdf.isLicensed("viewer") { model.flash(t("license_missing")) }
+            } catch DocModel.OpenError.passwordNeeded {
+                passwordWrong = password != nil
+                passwordFor = (data, name, restored)
+            } catch {
+                model.flash(t(name.lowercased().hasSuffix(".pdf") ? "open_failed" : "office_failed"))
+            }
         }
     }
 
     func retryPassword() {
-        guard let (d, n) = passwordFor else { return }
+        guard let (d, n, r) = passwordFor else { return }
         let pw = password
         password = ""
         passwordFor = nil
-        DispatchQueue.main.async { open(d, n, password: pw) }
+        DispatchQueue.main.async { open(d, n, password: pw, restored: r) }
     }
 
     func pick(_ purpose: ImportPurpose, done: ((URL) -> Void)? = nil) {
@@ -335,19 +413,20 @@ struct ContentView: View {
         switch g {
         case .moved(let page, let box, let dx, let dy):
             if m.mode == .content {
-                let ok = box.isImage
-                    ? m.mutate(page: page) { d in
+                let move: (NexPdfDocument) throws -> Void = box.isImage
+                    ? { d in
                         _ = try d.transformImage(page: page, id: box.key, llx: box.rect.minX + dx, lly: box.rect.minY + dy, urx: box.rect.maxX + dx, ury: box.rect.maxY + dy)
                     }
-                    : m.mutate(page: page) { d in
+                    : { d in
                         _ = try d.editText(page: page, id: box.key, changeJson: String(format: "{\"dx\":%.2f,\"dy\":%.2f}", locale: Locale(identifier: "en_US_POSIX"), dx, dy))
                     }
-                if ok { m.flash(t("content_moved")) }
+                m.mutate(page: page, move) { ok in if ok { m.flash(t("content_moved")) } }
                 m.selectedAnnot = nil
             } else {
                 let parts = box.key.split(separator: ":").compactMap { Int($0) }
                 guard parts.count == 2 else { return }
-                if m.mutate(page: page, { d in _ = try d.moveAnnotation(num: UInt32(parts[0]), generation: UInt16(parts[1]), dx: dx, dy: dy) }) {
+                m.mutate(page: page, { d in _ = try d.moveAnnotation(num: UInt32(parts[0]), generation: UInt16(parts[1]), dx: dx, dy: dy) }) { ok in
+                    guard ok else { return }
                     m.flash(t("moved"))
                     var b = box
                     b.rect = b.rect.offsetBy(dx: dx, dy: dy)
@@ -429,8 +508,8 @@ struct ContentView: View {
             case .redaction:
                 let white = m.redactWhite
                 confirm = Confirm(title: t("redact_title"), message: t("redact_msg"), action: t("redact_apply"), destructive: true) {
-                    if m.mutate(page: page, { d in _ = try d.applyRedaction(pageIndex: page, llx: r.minX, lly: r.minY, urx: r.maxX, ury: r.maxY, fillWhite: white ? 1 : 0) }) {
-                        m.flash(t("redacted"))
+                    m.mutate(page: page, { d in _ = try d.applyRedaction(pageIndex: page, llx: r.minX, lly: r.minY, urx: r.maxX, ury: r.maxY, fillWhite: white ? 1 : 0) }) { ok in
+                        if ok { m.flash(t("redacted")) }
                     }
                 }
             case .viewer:
@@ -443,10 +522,11 @@ struct ContentView: View {
         let m = model
         let white = m.redactWhite
         confirm = Confirm(title: t("redact_title"), message: label + "\n\n" + t("redact_msg"), action: t("redact_apply"), destructive: true) {
-            var n: Int32 = 0
-            if m.mutate(page: nil, { d in n = try d.redactMatches(query: query, mode: mode, fillWhite: white ? 1 : 0) }) {
-                if n == 0 { m.dropLastUndo() }
-                m.flash(t("redacted_n").replacingOccurrences(of: "{n}", with: String(n)))
+            let n = Box<Int32>(0)
+            m.mutate(page: nil, { d in n.value = try d.redactMatches(query: query, mode: mode, fillWhite: white ? 1 : 0) }) { ok in
+                guard ok else { return }
+                if n.value == 0 { m.dropLastUndo() }
+                m.flash(t("redacted_n").replacingOccurrences(of: "{n}", with: String(n.value)))
             }
         }
     }
@@ -461,7 +541,8 @@ struct ContentView: View {
         let left = max(4, min(size.width - w - 4, p.x - w / 2))
         let top = max(4, min(size.height - h - 4, p.y - h / 2))
         let (ink, width) = sig.pdfStrokes(view: CGRect(x: left, y: top, width: w, height: h), geometry: geo)
-        if model.mutate(page: page, { d in _ = try d.addInkSignature(pageIndex: page, colorHex: sig.c, strokeWidth: width, strokes: ink) }) {
+        model.mutate(page: page, { d in _ = try d.addInkSignature(pageIndex: page, colorHex: sig.c, strokeWidth: width, strokes: ink) }) { ok in
+            guard ok else { return }
             model.flash(t("sig_added"))
             model.annotTool = "Select"
             model.refreshOverlays()
@@ -482,11 +563,12 @@ struct ContentView: View {
             v.size.height = v.width / aspect
         }
         let r = geo.rectToPdf(v)
-        if model.mutate(page: page, { d in
+        pendingStamp = nil
+        model.mutate(page: page, { d in
             _ = try d.addImageStamp(page: page, llx: r.minX, lly: r.minY, urx: r.maxX, ury: r.maxY, rgba: st.rgba, width: UInt32(st.w), height: UInt32(st.h), opacity: 1)
-        }) {
+        }) { ok in
+            if !ok { pendingStamp = st; return }
             model.flash(t("image_stamp_added"))
-            pendingStamp = nil
             model.annotTool = "Select"
             model.refreshOverlays()
         }
@@ -498,9 +580,10 @@ struct ContentView: View {
         let unit = MeasureUnit.current
         let pts = points.map { String(format: "[%.2f,%.2f]", locale: Locale(identifier: "en_US_POSIX"), $0.x, $0.y) }.joined(separator: ",")
         let json = "{\"kind\":\"\(kind)\",\"points\":[\(pts)],\"unit\":\"\(unit.name)\",\"per_point\":\(unit.perPoint),\"color\":\"#2F54D6\"}"
-        var out = ""
-        if model.mutate(page: page, { d in out = try d.addMeasurement(page: page, json: json) }) {
-            let text = (NexPdf.json(out) as? [String: Any])?["text"] as? String ?? ""
+        let out = Box("")
+        model.mutate(page: page, { d in out.value = try d.addMeasurement(page: page, json: json) }) { ok in
+            guard ok else { return }
+            let text = (NexPdf.json(out.value) as? [String: Any])?["text"] as? String ?? ""
             confirm = Confirm(title: t("measure_result"), message: text, action: t("ok")) {}
         }
     }
@@ -509,6 +592,7 @@ struct ContentView: View {
 /// The per-mode tool row at the bottom.
 struct ToolStrip: View {
     @ObservedObject var model: DocModel
+    private var ui: NexUI { model.ui }
     @Binding var sheet: SheetKind?
     var onStamp: () -> Void
     var onMeasure: () -> Void
@@ -532,7 +616,7 @@ struct ToolStrip: View {
     @ViewBuilder var tools: some View {
         switch model.mode {
         case .annotations:
-            ForEach(NexUI.shared.annotTools, id: \.key) { tool in
+            ForEach(ui.annotTools, id: \.key) { tool in
                 chip(tool.icon, t(tool.key) == tool.key ? tool.key : t(tool.key), on: model.annotTool == tool.key) {
                     if tool.key == "Signature" {
                         if model.pendingSignature == nil { sheet = .signatureList }
@@ -547,19 +631,19 @@ struct ToolStrip: View {
                 }
             }
             Divider().frame(height: 26)
-            if NexUI.shared.annotAllowed("ImageStamp") { chip("photo", t("image_stamp"), on: model.annotTool == "ImageStamp", action: onStamp) }
-            if !NexUI.shared.hidden("menu.measure") { chip("ruler", t("measure"), on: model.measureKind != nil, action: onMeasure) }
+            if ui.annotAllowed("ImageStamp") { chip("photo", t("image_stamp"), on: model.annotTool == "ImageStamp", action: onStamp) }
+            if !ui.hidden("menu.measure") { chip("ruler", t("measure"), on: model.measureKind != nil, action: onMeasure) }
             if let tool = model.annotTool, model.styles[tool] != nil {
                 chip("paintpalette", t("style"), on: false) { sheet = .annotStyle }
             }
         case .forms:
-            ForEach(NexUI.shared.formTools, id: \.key) { tool in
+            ForEach(ui.formTools, id: \.key) { tool in
                 chip(tool.icon, t(tool.key), on: model.formTool == tool.key) {
                     model.formTool = model.formTool == tool.key ? nil : tool.key
                 }
             }
             Divider().frame(height: 26)
-            if !NexUI.shared.hidden("menu.formsData") { chip("pencil.and.list.clipboard", t("fill_fields"), on: false) { sheet = .forms } }
+            if !ui.hidden("menu.formsData") { chip("pencil.and.list.clipboard", t("fill_fields"), on: false) { sheet = .forms } }
         case .content:
             chip("character.cursor.ibeam", t("edit_text"), on: model.contentTool == "edit") { model.contentTool = "edit"; model.refreshOverlays(); model.flash(t("hint_content")) }
             chip("textformat.size", t("add_text"), on: model.contentTool == "add") { model.contentTool = "add"; model.refreshOverlays() }
@@ -583,12 +667,12 @@ struct ToolStrip: View {
         case .viewer:
             EmptyView()
         }
-        let custom = NexUI.shared.customItems("toolbar", mode: model.mode)
+        let custom = ui.customItems("toolbar", mode: model.mode)
         if !custom.isEmpty {
             if model.mode != .viewer { Divider().frame(height: 26) }
             ForEach(custom) { item in
                 chip(NexUI.symbol(item.icon), item.title, on: false) {
-                    NexUI.shared.emit(.customItemTapped, ["id": item.id, "mode": model.mode.rawValue, "page": model.currentPage + 1])
+                    ui.emit(.customItemTapped, ["id": item.id, "mode": model.mode.rawValue, "page": model.currentPage + 1])
                 }
                 .accessibilityIdentifier("custom." + item.id)
             }
@@ -606,7 +690,8 @@ struct ToolStrip: View {
             Button(role: .destructive) {
                 let parts = sel.box.key.split(separator: ":").compactMap { Int($0) }
                 guard parts.count == 2 else { return }
-                if model.mutate(page: sel.page, { d in _ = try d.removeAnnotation(pageIndex: sel.page, num: UInt32(parts[0]), generation: UInt16(parts[1])) }) {
+                model.mutate(page: sel.page, { d in _ = try d.removeAnnotation(pageIndex: sel.page, num: UInt32(parts[0]), generation: UInt16(parts[1])) }) { ok in
+                    guard ok else { return }
                     model.selectedAnnot = nil
                     model.flash(t("deleted"))
                 }
@@ -630,6 +715,12 @@ struct ToolStrip: View {
         }
         .accessibilityLabel(label)
     }
+}
+
+/// A value an edit running on the document queue hands back to its completion.
+final class Box<T>: @unchecked Sendable {
+    var value: T
+    init(_ value: T) { self.value = value }
 }
 
 /// Pixels of an image, scaled to at most `maxSide`: RGBA, 8 bits per channel.

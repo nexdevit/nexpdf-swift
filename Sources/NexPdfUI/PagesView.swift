@@ -1,4 +1,5 @@
 #if os(iOS)
+@_spi(UI) import NexPdf
 import SwiftUI
 import UIKit
 
@@ -32,6 +33,7 @@ struct PagesView: UIViewRepresentable {
         sv.maximumZoomScale = 5
         sv.delegate = context.coordinator
         sv.alwaysBounceVertical = true
+        sv.keyboardDismissMode = .interactive
         let content = UIView()
         sv.addSubview(content)
         context.coordinator.scroll = sv
@@ -44,6 +46,12 @@ struct PagesView: UIViewRepresentable {
         context.coordinator.sync()
     }
 
+    /// The pages are gone (reader closed, document view replaced): drop every queued render.
+    static func dismantleUIView(_ sv: UIScrollView, coordinator: Coordinator) {
+        coordinator.pages.forEach { $0.unload() }
+        coordinator.model.cancelRenders()
+    }
+
     @MainActor
     final class Coordinator: NSObject, UIScrollViewDelegate {
         var parent: PagesView
@@ -53,16 +61,52 @@ struct PagesView: UIViewRepresentable {
         var laidOutWidth: CGFloat = 0
         var geometryKey = ""
 
-        init(_ p: PagesView) { parent = p }
+        init(_ p: PagesView) {
+            parent = p
+            super.init()
+            let nc = NotificationCenter.default
+            nc.addObserver(self, selector: #selector(keyboardChanged(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+            nc.addObserver(self, selector: #selector(keyboardChanged(_:)), name: UIResponder.keyboardWillHideNotification, object: nil)
+        }
 
         var model: DocModel { parent.model }
+
+        /// Keeps the content above the keyboard while a form field is edited on the page.
+        @objc func keyboardChanged(_ n: Notification) {
+            guard let sv = scroll, let window = sv.window else { return }
+            var inset: CGFloat = 0
+            if n.name != UIResponder.keyboardWillHideNotification, let end = (n.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue {
+                let mine = sv.convert(sv.bounds, to: window)
+                inset = max(0, mine.maxY - end.minY)
+            }
+            sv.contentInset.bottom = inset
+            sv.verticalScrollIndicatorInsets.bottom = inset
+            if inset == 0 { pendingReveal = nil }
+            if inset > 0, let pending = pendingReveal {
+                pendingReveal = nil
+                DispatchQueue.main.async { self.reveal(page: pending.0, rect: pending.1) }
+            }
+        }
+
+        /// A form field box waiting for the keyboard before it is scrolled into view.
+        private var pendingReveal: (Int, CGRect)?
+
+        /// Scrolls a box of page `page` (page-view coordinates) into the visible area.
+        func reveal(page: Int, rect: CGRect) {
+            guard let sv = scroll, page < pages.count else { return }
+            if sv.contentInset.bottom == 0 { pendingReveal = (page, rect) }
+            let r = pages[page].convert(rect, to: sv).insetBy(dx: -16, dy: -24)
+            let visible = CGRect(x: sv.contentOffset.x, y: sv.contentOffset.y, width: sv.bounds.width,
+                                 height: sv.bounds.height - sv.contentInset.bottom)
+            if !visible.contains(r) { sv.scrollRectToVisible(r, animated: true) }
+        }
 
         func sync() {
             guard let sv = scroll, let content else { return }
             let key = model.pageSizes.map { "\($0.width)x\($0.height)" }.joined(separator: ",")
             if key != geometryKey {
                 geometryKey = key
-                pages.forEach { $0.removeFromSuperview() }
+                pages.forEach { $0.unload(); $0.removeFromSuperview() }
                 pages = model.pageSizes.indices.map { i in
                     let v = PageView(index: i, coordinator: self)
                     content.addSubview(v)
@@ -122,7 +166,11 @@ struct PagesView: UIViewRepresentable {
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { content }
 
-        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) { loadVisible() }
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            loadVisible()
+            // Sharp form editors at the new zoom (the zoom only scales their pixels).
+            for v in pages { v.setOverlayScale(scale) }
+        }
 
         func scrollViewDidScroll(_ sv: UIScrollView) {
             loadVisible()
@@ -167,10 +215,16 @@ final class PageView: UIView {
     private let blocksLayer = CAShapeLayer()
     private let selectLayer = CAShapeLayer()
     private var loadedKey: NSString?
+    /// The render on its way (cancelled when the page scrolls far away or is replaced).
+    private var ticket: NexPdfTicket?
     private var start: CGPoint?
     private var inkPoints: [CGPoint] = []
     private var movingBox: PdfBox?
     private var moveOffset: CGPoint = .zero
+    /// Form fields filled on the page (SwiftUI, created when the page first shows a field).
+    private let formContainer = FormOverlayContainer()
+    private var formHost: UIHostingController<PageFormOverlay>?
+    private var overlayScale: CGFloat = 1
 
     init(index: Int, coordinator: PagesView.Coordinator) {
         self.index = index
@@ -184,6 +238,9 @@ final class PageView: UIView {
         imageView.contentMode = .scaleToFill
         addSubview(imageView)
         for l in [hitsLayer, blocksLayer, selectLayer, overlay] { layer.addSublayer(l) }
+        formContainer.backgroundColor = .clear
+        formContainer.isHidden = true
+        addSubview(formContainer)
         hitsLayer.fillColor = UIColor(red: 1, green: 0.83, blue: 0.2, alpha: 0.35).cgColor
         blocksLayer.fillColor = UIColor.clear.cgColor
         blocksLayer.strokeColor = UIColor.systemBlue.cgColor
@@ -200,9 +257,11 @@ final class PageView: UIView {
         isMultipleTouchEnabled = false
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(onDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
+        doubleTap.delegate = self
         addGestureRecognizer(doubleTap)
         self.doubleTap = doubleTap
         let tap = UITapGestureRecognizer(target: self, action: #selector(onTap(_:)))
+        tap.delegate = self
         // A disabled double tap (editing tools) counts as failed, so single taps are not delayed.
         tap.require(toFail: doubleTap)
         addGestureRecognizer(tap)
@@ -224,7 +283,62 @@ final class PageView: UIView {
         super.layoutSubviews()
         imageView.frame = bounds
         for l in [hitsLayer, blocksLayer, selectLayer, overlay] { l.frame = bounds }
+        formContainer.frame = bounds
+        formHost?.view.frame = formContainer.bounds
         refresh()
+    }
+
+    // MARK: form fields
+
+    /// Shows the in-place form editors when the page has fields and filling is on.
+    private func refreshForms() {
+        let widgets = model.formFillingEnabled ? model.formWidgets(on: index) : []
+        guard !widgets.isEmpty, bounds.width > 0 else {
+            if !formContainer.isHidden {
+                // Commits a field being edited (its editor loses focus), outside this update.
+                let c = formContainer
+                DispatchQueue.main.async { c.endEditing(true) }
+                formContainer.isHidden = true
+            }
+            formContainer.activeRects = []
+            return
+        }
+        if formHost == nil {
+            let c = coordinator, page = index
+            let host = UIHostingController(rootView: PageFormOverlay(model: model, page: index) { [weak c] r in
+                c?.reveal(page: page, rect: r)
+            })
+            host.view.backgroundColor = .clear
+            host.view.frame = formContainer.bounds
+            host.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            formContainer.addSubview(host.view)
+            formHost = host
+            setOverlayScale(coordinator.scroll?.zoomScale ?? 1)
+        }
+        formContainer.isHidden = false
+        formContainer.activeRects = widgets.map { toView($0.widget.rect) }
+        if overlayScale > 1 { setOverlayScale(overlayScale) }
+    }
+
+    /// Renders the editors at the zoom's resolution so text stays sharp when zoomed in.
+    func setOverlayScale(_ zoom: CGFloat) {
+        overlayScale = zoom
+        guard let v = formHost?.view else { return }
+        let s = UIScreen.main.scale * min(max(1, zoom), 5)
+        func apply(_ view: UIView) {
+            view.contentScaleFactor = s
+            view.layer.contentsScale = s
+            view.subviews.forEach(apply)
+        }
+        apply(v)
+    }
+
+    func endFormEditing() {
+        if !formContainer.isHidden { formContainer.endEditing(true) }
+    }
+
+    private func touchInForm(_ g: UIGestureRecognizer) -> Bool {
+        !formContainer.isHidden && formContainer.point(inside: g.location(in: formContainer), with: nil)
     }
 
     // MARK: coordinates
@@ -242,13 +356,17 @@ final class PageView: UIView {
         let key = model.renderKey(index, px)
         if loadedKey == key { return }
         loadedKey = key
-        model.render(page: index, widthPx: px) { [weak self] img in
+        // A newer size or version supersedes the render still waiting.
+        ticket?.cancel()
+        ticket = model.render(page: index, widthPx: px) { [weak self] img in
             guard let self, self.loadedKey == key, let img else { return }
             self.imageView.image = img
         }
     }
 
     func unload() {
+        ticket?.cancel()
+        ticket = nil
         imageView.image = nil
         loadedKey = nil
     }
@@ -290,6 +408,7 @@ final class PageView: UIView {
         } else {
             selectLayer.path = nil
         }
+        refreshForms()
     }
 
     // MARK: gestures
@@ -304,6 +423,8 @@ final class PageView: UIView {
     }
 
     @objc private func onTap(_ g: UITapGestureRecognizer) {
+        // A tap beside the field being edited ends the edit (and commits it).
+        if model.formFillingEnabled { coordinator.pages.forEach { $0.endFormEditing() } }
         let p = g.location(in: self)
         let pdf = toPdf(p)
         if model.mode == .content && model.contentTool == "edit", let b = hitBox(p, in: model.contentBlocks[index] ?? []) {
@@ -397,6 +518,11 @@ final class PageView: UIView {
 }
 
 extension PageView: UIGestureRecognizerDelegate {
+    /// Touches on a form field belong to its editor, not to the page's tools.
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        !touchInForm(g)
+    }
+
     override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
         guard g is UIPanGestureRecognizer else { return true }
         let p = g.location(in: self)

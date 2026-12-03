@@ -155,18 +155,36 @@ public struct NexPdfUIEvent {
 
 // MARK: - Runtime (applied configuration)
 
-/// The configuration the reader is showing, resolved into what the views ask for.
+/// The configuration one reader is showing, resolved into what the views ask for. Each reader
+/// has its own (`NexPdfReaderView` creates it and hands it down as the `nexUI` environment
+/// value and through `DocModel.ui`), so two readers never see each other's configuration.
 final class NexUI: ObservableObject {
-    static let shared = NexUI()
-
-    @Published private(set) var config = NexPdfUIConfiguration()
+    @Published private(set) var config: NexPdfUIConfiguration
     var onEvent: ((NexPdfUIEvent) -> Void)?
     /// Set while the reader is presented modally: a close button appears at the start of the top bar.
     @Published var onClose: (() -> Void)?
+    /// This reader's strings are the ones `t()` uses (the reader on screen).
+    private var active = false
+
+    /// `activate`: make its strings current now (a reader about to be shown), so the first
+    /// frame is already in the configured language.
+    init(configuration: NexPdfUIConfiguration = .init(), onEvent: ((NexPdfUIEvent) -> Void)? = nil, activate: Bool = true) {
+        config = configuration
+        self.onEvent = onEvent
+        if activate { self.activate() }
+    }
 
     func apply(_ c: NexPdfUIConfiguration) {
+        guard c != config else { return }
         config = c
-        let g = c.globalConfig
+        if active { activate() }
+    }
+
+    /// Makes this reader's language and strings current. The string table is process-wide (the
+    /// views call `t()`): the reader that last appeared wins, which is the one the user sees.
+    func activate() {
+        active = true
+        let g = config.globalConfig
         L10n.configure(language: g?.language, strings: g?.strings, languages: g?.languages)
     }
 
@@ -308,7 +326,36 @@ final class NexUI: ObservableObject {
     }
 }
 
+/// The reader's configuration, for views without a `DocModel` (rows, sheets, the signature pad).
+private struct NexUIKey: EnvironmentKey {
+    /// Defaults only; never changed (each reader passes its own).
+    static let defaultValue = NexUI(activate: false)
+}
+
+extension EnvironmentValues {
+    var nexUI: NexUI {
+        get { self[NexUIKey.self] }
+        set { self[NexUIKey.self] = newValue }
+    }
+}
+
 // MARK: - Public entry points
+
+/// What the reader hands back when it closes (see `NexPdfReaderViewController`'s `onFinish` and
+/// `NexPdfReaderController.finish()`).
+public struct NexPdfReaderResult {
+    /// The document's file name (a converted Office file or picture gets `.pdf`).
+    public let fileName: String
+    /// The PDF with every change applied, saved in the app's caches directory
+    /// (`Library/Caches/NexPdfReader/results/<UUID>/`). The app owns it: move or delete it when
+    /// done. Nil when no document was open or it could not be saved.
+    public let fileURL: URL?
+    /// The document was changed (an edit, undo/redo, OCR, a signature) since it was opened.
+    public let modified: Bool
+
+    /// The saved bytes (reads `fileURL`).
+    public var data: Data? { fileURL.flatMap { try? Data(contentsOf: $0) } }
+}
 
 /// Drives a reader from the host app (open, save, mode, page, undo). Pass it to `NexPdfReaderView`.
 @MainActor
@@ -320,15 +367,38 @@ public final class NexPdfReaderController: ObservableObject {
     public enum OpenError: Error { case passwordRequired, failed(String), notReady }
 
     /// Opens a PDF (or DOCX/XLSX/PPTX, converted).
+    /// The file is parsed on the calling thread (so a wrong password throws here); the reader
+    /// shows it right after. `open(data:name:password:) async` does not block.
     public func open(data: Data, name: String = "document.pdf", password: String? = nil) throws {
         guard let model else { throw OpenError.notReady }
-        do { try model.open(data: data, name: name, password: password) } catch DocModel.OpenError.passwordNeeded {
+        let d: NexPdfDocument
+        do { d = try DocModel.openDocument(data: data, password: password) } catch DocModel.OpenError.passwordNeeded {
+            throw OpenError.passwordRequired
+        } catch DocModel.OpenError.failed(let m) { throw OpenError.failed(m) }
+        Task { await model.adopt(d, data: data, name: name, password: password) }
+    }
+
+    /// The current PDF with every change applied. Waits for edits already queued (and blocks
+    /// the calling thread meanwhile); prefer the `async` version.
+    public func documentData() -> Data? { model?.bytesBlocking() }
+
+    /// The current PDF with every change applied, without blocking.
+    public func documentData() async -> Data? { await model?.bytes() }
+
+    /// Opens a document without blocking the calling thread.
+    public func open(data: Data, name: String = "document.pdf", password: String? = nil) async throws {
+        guard let model else { throw OpenError.notReady }
+        do { try await model.open(data: data, name: name, password: password) } catch DocModel.OpenError.passwordNeeded {
             throw OpenError.passwordRequired
         } catch DocModel.OpenError.failed(let m) { throw OpenError.failed(m) }
     }
 
-    /// The current PDF with every change applied.
-    public func documentData() -> Data? { model?.bytes() }
+    /// Saves the document for the host app: a file in the caches directory and whether it was
+    /// changed. Nil while the reader shows no document.
+    public func finish() async -> NexPdfReaderResult? {
+        guard let model, model.hasDocument else { return nil }
+        return NexPdfReaderResult(fileName: model.name, fileURL: await model.exportForHost(), modified: model.modified)
+    }
     public var pageCount: Int { model?.pageCount ?? 0 }
     /// 1-based.
     public var currentPage: Int { (model?.currentPage ?? 0) + 1 }
@@ -336,8 +406,8 @@ public final class NexPdfReaderController: ObservableObject {
     public var fileName: String { model?.name ?? "" }
 
     public func setMode(_ mode: String) {
-        guard let m = Mode(rawValue: mode), NexUI.shared.modes.contains(m) else { return }
-        model?.mode = m
+        guard let model, let m = Mode(rawValue: mode), model.ui.modes.contains(m) else { return }
+        model.mode = m
     }
 
     /// 1-based page number.
@@ -348,8 +418,8 @@ public final class NexPdfReaderController: ObservableObject {
         model.scrollRequest = p
     }
 
-    public func undo() { if !NexUI.shared.readOnly { model?.undo() } }
-    public func redo() { if !NexUI.shared.readOnly { model?.redo() } }
+    public func undo() { if let model, !model.ui.readOnly { model.undo() } }
+    public func redo() { if let model, !model.ui.readOnly { model.redo() } }
 }
 
 /// The ready-made NexPDF reader (annotations, forms, content editing, redaction, signatures, …).
@@ -359,68 +429,125 @@ public struct NexPdfReaderView: View {
     let configuration: NexPdfUIConfiguration
     let controller: NexPdfReaderController?
     let onEvent: ((NexPdfUIEvent) -> Void)?
+    /// The view controller's own configuration object (its close button lives there).
+    let ui: NexUI?
 
     public init(document: Data? = nil, fileName: String = "document.pdf", configuration: NexPdfUIConfiguration = .init(),
                 controller: NexPdfReaderController? = nil, onEvent: ((NexPdfUIEvent) -> Void)? = nil) {
+        self.init(document: document, fileName: fileName, configuration: configuration, controller: controller, onEvent: onEvent, ui: nil)
+    }
+
+    init(document: Data?, fileName: String, configuration: NexPdfUIConfiguration, controller: NexPdfReaderController?,
+         onEvent: ((NexPdfUIEvent) -> Void)?, ui: NexUI?) {
         self.document = document
         self.fileName = fileName
         self.configuration = configuration
         self.controller = controller
         self.onEvent = onEvent
-        NexUI.shared.apply(configuration)
-        NexUI.shared.onEvent = onEvent
+        self.ui = ui
     }
 
     public var body: some View {
-        ReaderRoot(document: document, fileName: fileName, configuration: configuration, controller: controller)
+        ReaderRoot(document: document, fileName: fileName, configuration: configuration, controller: controller, onEvent: onEvent,
+                   ui: ui ?? NexUI(configuration: configuration, onEvent: onEvent))
     }
 }
 
-/// Applies the configuration (colour scheme, accent) around the reader.
+/// Applies the configuration (colour scheme, accent) around the reader. Owns this reader's `NexUI`.
 struct ReaderRoot: View {
     let document: Data?
     let fileName: String
     let configuration: NexPdfUIConfiguration
     let controller: NexPdfReaderController?
-    @ObservedObject var ui = NexUI.shared
+    let onEvent: ((NexPdfUIEvent) -> Void)?
+    @StateObject private var ui: NexUI
+
+    init(document: Data?, fileName: String, configuration: NexPdfUIConfiguration, controller: NexPdfReaderController?,
+         onEvent: ((NexPdfUIEvent) -> Void)?, ui: @autoclosure @escaping () -> NexUI) {
+        self.document = document
+        self.fileName = fileName
+        self.configuration = configuration
+        self.controller = controller
+        self.onEvent = onEvent
+        _ui = StateObject(wrappedValue: ui())
+    }
 
     var body: some View {
-        ContentView(initialDocument: document, initialName: fileName, controller: controller)
+        ContentView(ui: ui, initialDocument: document, initialName: fileName, controller: controller)
+            .environment(\.nexUI, ui)
             .preferredColorScheme(ui.colorScheme)
             .accentColor(ui.accent)
-            .onAppear { if ui.config != configuration { ui.apply(configuration) } }
+            .onAppear {
+                ui.onEvent = onEvent
+                ui.apply(configuration)
+                ui.activate()
+            }
+            .onChange(of: configuration) { ui.apply($0) }
     }
 }
 
 /// UIKit wrapper, for UIKit apps and the Flutter / React Native bridges.
 public final class NexPdfReaderViewController: UIHostingController<NexPdfReaderView> {
     public let controller: NexPdfReaderController
+    private let ui: NexUI
+    /// Called once when the reader is dismissed (or removed from its parent), after the `closed`
+    /// event, with the document saved to a file in the caches directory and whether it was
+    /// changed (nil when no document was open). Nothing is saved when it is not set.
+    public var onFinish: ((NexPdfReaderResult?) -> Void)?
+    private var finished = false
 
+    /// `onFinish`: see the property.
     public init(document: Data? = nil, fileName: String = "document.pdf", configuration: NexPdfUIConfiguration = .init(),
-                onEvent: ((NexPdfUIEvent) -> Void)? = nil) {
+                onEvent: ((NexPdfUIEvent) -> Void)? = nil, onFinish: ((NexPdfReaderResult?) -> Void)? = nil) {
         let c = NexPdfReaderController()
+        let ui = NexUI(configuration: configuration, onEvent: onEvent)
         controller = c
-        super.init(rootView: NexPdfReaderView(document: document, fileName: fileName, configuration: configuration, controller: c, onEvent: onEvent))
+        self.ui = ui
+        self.onFinish = onFinish
+        super.init(rootView: NexPdfReaderView(document: document, fileName: fileName, configuration: configuration, controller: c,
+                                              onEvent: onEvent, ui: ui))
     }
 
     /// Builds the reader from configuration JSON (the shared schema). Invalid JSON falls back to the defaults.
-    public convenience init(document: Data? = nil, fileName: String = "document.pdf", configurationJSON: String, onEvent: ((NexPdfUIEvent) -> Void)? = nil) {
-        self.init(document: document, fileName: fileName, configuration: (try? NexPdfUIConfiguration(json: configurationJSON)) ?? .init(), onEvent: onEvent)
+    public convenience init(document: Data? = nil, fileName: String = "document.pdf", configurationJSON: String,
+                            onEvent: ((NexPdfUIEvent) -> Void)? = nil, onFinish: ((NexPdfReaderResult?) -> Void)? = nil) {
+        self.init(document: document, fileName: fileName, configuration: (try? NexPdfUIConfiguration(json: configurationJSON)) ?? .init(),
+                  onEvent: onEvent, onFinish: onFinish)
     }
 
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         // Presented modally (React Native, Flutter, UIKit apps): offer a close button.
         if presentingViewController != nil && navigationController == nil {
-            NexUI.shared.onClose = { [weak self] in self?.dismiss(animated: true) }
+            ui.onClose = { [weak self] in self?.dismiss(animated: true) }
         }
+    }
+
+    /// Leaving for good: dismissed (itself, or the container it is in), or removed from its
+    /// parent (popped). Not when only covered (a push on top of it, a full-screen presentation).
+    private var isClosing: Bool {
+        var vc: UIViewController? = self
+        while let c = vc {
+            if c.isBeingDismissed || c.isMovingFromParent { return true }
+            vc = c.parent
+        }
+        return false
     }
 
     public override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if isBeingDismissed || isMovingFromParent || presentingViewController == nil {
-            NexUI.shared.onClose = nil
-            NexUI.shared.emit(.closed, ["filename": controller.fileName])
+        if isClosing {
+            ui.onClose = nil
+            ui.emit(.closed, ["filename": controller.fileName])
+            guard !finished, let onFinish else { return }
+            finished = true
+            // `controller` keeps the document model alive (strongly, for this task) until saved.
+            let c = controller
+            let model = c.model
+            Task { @MainActor in
+                let result = await c.finish()
+                withExtendedLifetime(model) { onFinish(result) }
+            }
         }
     }
 

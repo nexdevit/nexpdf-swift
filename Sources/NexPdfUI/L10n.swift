@@ -58,6 +58,15 @@ let EXTRA_ROWS: [(String, String, String, String)] = [
     ("move_down", "Move down", "Mover para baixo", "Bajar"),
     ("measure_distance_short", "Distance", "Distância", "Distancia"),
     ("measure_area_short", "Area", "Área", "Área"),
+    ("sig_add", "Add signature", "Adicionar assinatura", "Añadir firma"),
+    ("sig_tab_draw", "Draw", "Desenhar", "Dibujar"),
+    ("sig_tab_image", "Image", "Imagem", "Imagen"),
+    ("sig_tab_type", "Type", "Escrever", "Escribir"),
+    ("sig_type_hint", "Type your name", "Escreva o seu nome", "Escribe tu nombre"),
+    ("sig_pick_image", "Choose a picture of your signature", "Escolha uma imagem da sua assinatura", "Elige una imagen de tu firma"),
+    ("sig_choose_photo", "Photos", "Fotografias", "Fotos"),
+    ("sig_choose_file", "Files", "Ficheiros", "Archivos"),
+    ("sig_remove_white", "Remove white background", "Remover o fundo branco", "Quitar el fondo blanco"),
 ]
 
 #endif

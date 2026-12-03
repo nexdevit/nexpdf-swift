@@ -1,6 +1,6 @@
 #if os(iOS)
 import Foundation
-import NexPdf
+@_spi(UI) import NexPdf
 import SwiftUI
 import UIKit
 
@@ -114,6 +114,103 @@ struct PageGeometry: Equatable {
     }
 }
 
+/// One widget (a field's box on a page) from `nexpdf_form_fields_json`.
+struct FormWidget: Equatable, Identifiable {
+    var num: Int
+    var gen: Int
+    var page: Int
+    var rect: CGRect // PDF space: x = llx, y = lly
+    var onState: String?
+    var id: String { "\(num):\(gen)" }
+}
+
+struct FormOption: Equatable, Hashable {
+    var value: String
+    var text: String
+}
+
+/// An AcroForm field as `nexpdf_form_fields_json` reports it.
+struct FormField: Equatable, Identifiable {
+    var name: String
+    var kind: String // text, checkbox, radio, choice, button, signature
+    /// Text value, radio state or the first selected option.
+    var value = ""
+    /// Selected options of a choice field.
+    var selected: [String] = []
+    var checked = false
+    var readOnly = false
+    var required = false
+    var widgets: [FormWidget] = []
+    var combo = false
+    var editable = false
+    var multiSelect = false
+    var options: [FormOption] = []
+    var align = "left"
+    /// nil = auto size.
+    var fontSize: Double?
+    var textColor: String?
+    var multiline = false
+    var password = false
+    var comb = false
+    var maxLen: Int?
+    var signed = false
+    var hasAppearance = false
+    var id: String { name }
+
+    init?(json o: [String: Any]) {
+        guard let name = o["name"] as? String, let kind = o["kind"] as? String else { return nil }
+        self.name = name
+        self.kind = kind
+        switch o["value"] {
+        case let b as Bool: checked = b; value = b ? "true" : "false"
+        case let s as String: value = s; selected = [s]
+        case let a as [Any]: selected = a.compactMap { $0 as? String }; value = selected.first ?? ""
+        default: break
+        }
+        readOnly = o["read_only"] as? Bool ?? false
+        required = o["required"] as? Bool ?? false
+        let num = { (v: Any?) in (v as? NSNumber)?.doubleValue }
+        widgets = (o["widgets"] as? [[String: Any]] ?? []).compactMap { w in
+            guard let n = (w["num"] as? NSNumber)?.intValue, let page = (w["page"] as? NSNumber)?.intValue,
+                  let llx = num(w["llx"]), let lly = num(w["lly"]), let urx = num(w["urx"]), let ury = num(w["ury"]) else { return nil }
+            return FormWidget(num: n, gen: (w["gen"] as? NSNumber)?.intValue ?? 0, page: page,
+                              rect: CGRect(x: min(llx, urx), y: min(lly, ury), width: abs(urx - llx), height: abs(ury - lly)),
+                              onState: w["on_state"] as? String)
+        }
+        combo = o["combo"] as? Bool ?? false
+        editable = o["editable"] as? Bool ?? false
+        multiSelect = o["multi_select"] as? Bool ?? false
+        options = (o["options"] as? [[String: Any]] ?? []).compactMap { op in
+            guard let v = op["value"] as? String else { return nil }
+            return FormOption(value: v, text: (op["text"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? v)
+        }
+        align = o["align"] as? String ?? "left"
+        fontSize = num(o["font_size"]).flatMap { $0 > 0 ? $0 : nil }
+        textColor = o["text_color"] as? String
+        multiline = o["multiline"] as? Bool ?? false
+        password = o["password"] as? Bool ?? false
+        comb = o["comb"] as? Bool ?? false
+        maxLen = (o["max_len"] as? NSNumber)?.intValue
+        signed = o["signed"] as? Bool ?? false
+        hasAppearance = o["has_appearance"] as? Bool ?? false
+    }
+
+    /// Whether the in-place editor lets the user change it.
+    var isFillable: Bool { !readOnly && kind != "button" && !(kind == "signature" && signed) }
+
+    /// Whether a radio / check box widget is on.
+    func isOn(_ w: FormWidget) -> Bool {
+        kind == "radio" ? (w.onState != nil && w.onState == value) : checked
+    }
+}
+
+/// A widget with its field (what the page overlay draws).
+struct FormWidgetRef: Identifiable {
+    var field: FormField
+    var widget: FormWidget
+    var id: String { widget.id }
+}
+
 /// A saved hand-drawn signature: normalised strokes (0…1) as on Android: {c, a, w, s}.
 struct SavedSignature: Codable, Identifiable, Equatable {
     var id = UUID()
@@ -123,12 +220,138 @@ struct SavedSignature: Codable, Identifiable, Equatable {
     var s: [[Double]]
 }
 
-/// One document, its edit history and what the UI shows. All core calls run on `queue`
-/// (NexPDF documents are not thread-safe); the UI only touches published state.
+/// An error of the reader itself (not of the engine).
+typealias ReaderError = NexPdfReaderError
+
+/// A file handed to the share sheet, in its own directory (removed when the sheet closes).
+struct ShareItem: Identifiable {
+    let id = UUID()
+    let url: URL
+    let dir: URL
+}
+
+/// Temporary files of one reader: the undo snapshots spilled to disk (caches directory), the
+/// files handed to the share sheet (temporary directory), each in a directory of its own, and the
+/// recovery copy of an edited document written when the app goes to the background (complete
+/// file protection; the recovery copy until the first unlock, as the device may be locking while
+/// it is written). Snapshots and shares are deleted when the reader goes away; whatever
+/// an earlier run left (a crash, a kill) is deleted when the first reader of a process starts.
+/// Recovery copies outlive the process (that is their point) and are deleted when the reader is
+/// closed in the foreground, or after two days (as on Android).
+final class ReaderFiles: @unchecked Sendable {
+    static let root = FileManager.default.temporaryDirectory.appendingPathComponent("NexPdfReader", isDirectory: true)
+    static let cachesRoot = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        ?? FileManager.default.temporaryDirectory).appendingPathComponent("NexPdfReader", isDirectory: true)
+    static let historyRoot = cachesRoot.appendingPathComponent("history", isDirectory: true)
+    static let stateRoot = cachesRoot.appendingPathComponent("state", isDirectory: true)
+    static let shareRoot = root.appendingPathComponent("share", isDirectory: true)
+    /// How long a recovery copy nobody came back for is kept.
+    static let stateLifetime: TimeInterval = 2 * 24 * 3600
+    /// Runs once per process, before the first reader creates anything.
+    private static let sweep: Void = {
+        NexPdfSafeFile.sweep(historyRoot, keeping: [])
+        NexPdfSafeFile.sweep(shareRoot, keeping: [])
+        NexPdfSafeFile.sweep(stateRoot, olderThan: Date().addingTimeInterval(-stateLifetime))
+    }()
+
+    let id = UUID().uuidString
+    private let lock = NSLock()
+    private var shares: Set<URL> = []
+    private var _recoveryId: String
+
+    init() {
+        _ = Self.sweep
+        _recoveryId = id
+    }
+
+    deinit {
+        removeAllShares()
+        try? FileManager.default.removeItem(at: historyDir)
+    }
+
+    var historyDir: URL { Self.historyRoot.appendingPathComponent(id, isDirectory: true) }
+
+    /// The name of this reader's recovery copy: its own id, or the one it was restored from.
+    var recoveryId: String {
+        get { lock.lock(); defer { lock.unlock() }; return _recoveryId }
+        set { lock.lock(); _recoveryId = newValue; lock.unlock() }
+    }
+
+    /// The recovery copy named `id` (nil for a name that is not one of ours).
+    static func recoveryURL(_ id: String) -> URL? {
+        guard UUID(uuidString: id) != nil else { return nil }
+        return stateRoot.appendingPathComponent(id + ".pdf", isDirectory: false)
+    }
+
+    func writeRecovery(_ data: Data) -> Bool {
+        guard let url = Self.recoveryURL(recoveryId) else { return false }
+        do {
+            try NexPdfSafeFile.makeDirectory(Self.stateRoot)
+            // Written on the way to the background: the device may be locking.
+            try data.write(to: url, options: NexPdfSafeFile.backgroundWrite)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func removeRecovery() {
+        if let url = Self.recoveryURL(recoveryId) { try? FileManager.default.removeItem(at: url) }
+    }
+
+    /// A new directory for one share.
+    func newShareDir() throws -> URL {
+        let dir = try NexPdfSafeFile.makeUniqueDirectory(in: Self.shareRoot.appendingPathComponent(id, isDirectory: true))
+        lock.lock()
+        shares.insert(dir)
+        lock.unlock()
+        return dir
+    }
+
+    func removeShareDir(_ dir: URL) {
+        lock.lock()
+        let known = shares.remove(dir) != nil
+        lock.unlock()
+        if known { try? FileManager.default.removeItem(at: dir) }
+    }
+
+    func removeAllShares() {
+        lock.lock()
+        shares.removeAll()
+        lock.unlock()
+        try? FileManager.default.removeItem(at: Self.shareRoot.appendingPathComponent(id, isDirectory: true))
+    }
+}
+
+/// What the document queue owns (see `NexPdfDocState`). Only touched inside jobs of
+/// `DocModel.worker`, one at a time.
+typealias DocState = NexPdfDocState
+
+/// One document, its edit history and what the UI shows. Every engine call runs on `worker`
+/// (NexPDF documents allow one thread at a time), never on the main thread: edits, undo, search
+/// and form reloads are interactive jobs that go ahead of queued page renders, renders are
+/// dropped at dequeue once stale, and long jobs (exports, OCR, signing) run on a private copy.
 @MainActor
 final class DocModel: ObservableObject {
-    let queue = DispatchQueue(label: "com.nexdevit.nexpdf.demo.doc", qos: .userInitiated)
-    private(set) var doc: NexPdfDocument?
+    let ui: NexUI
+    private let worker = NexPdfWorkQueue(label: "com.nexdevit.nexpdf.reader.doc")
+    private let state: DocState
+    private let files: ReaderFiles
+    /// Mirror of `state.generation` as far as the UI has caught up.
+    private var generation = 0
+    /// Cancelled (and replaced) when the pages view goes away: every queued render is dropped.
+    private var renderEpoch = NexPdfTicket()
+    private var searchToken = 0
+    private var busyToken = 0
+    /// Fields with a change on its way to the engine (a second tap waits for the first).
+    private var pendingFields: Set<String> = []
+
+    private(set) var hasDocument = false
+    /// Set by edits; reported (with the bytes) when the reader closes.
+    private(set) var modified = false
+    /// Bumped by every change; the recovery copy on disk is of `recoveryVersion`.
+    private var editVersion = 0
+    private var recoveryVersion = 0
 
     @Published var name = "NexPDF.pdf"
     /// Displayed page sizes in points (crop box, rotation and user unit applied).
@@ -137,10 +360,10 @@ final class DocModel: ObservableObject {
     @Published var pageGeometry: [PageGeometry] = []
     @Published var pageVersions: [Int] = []
     @Published var currentPage = 0 {
-        didSet { if oldValue != currentPage && hasDocument { NexUI.shared.emit(.pageChanged, ["page": currentPage + 1, "pageCount": pageCount]) } }
+        didSet { if oldValue != currentPage && hasDocument { ui.emit(.pageChanged, ["page": currentPage + 1, "pageCount": pageCount]) } }
     }
     @Published var mode: Mode = .viewer {
-        didSet { if oldValue != mode { resetTools(); NexUI.shared.emit(.modeChanged, ["mode": mode.rawValue]) } }
+        didSet { if oldValue != mode { resetTools(); ui.emit(.modeChanged, ["mode": mode.rawValue]) } }
     }
     @Published var annotTool: String?
     @Published var formTool: String?
@@ -151,7 +374,7 @@ final class DocModel: ObservableObject {
     @Published var styles: [String: ToolStyle] = [:] {
         didSet {
             guard !loadingStyles else { return }
-            for (k, v) in styles where oldValue[k] != v { NexUI.shared.remember(k, v) }
+            for (k, v) in styles where oldValue[k] != v { ui.remember(k, v) }
         }
     }
     /// True while the initial styles are filled in, so they are not saved as user choices.
@@ -166,34 +389,156 @@ final class DocModel: ObservableObject {
     @Published var contentBlocks: [Int: [PdfBox]] = [:]
     @Published var annotBoxes: [Int: [PdfBox]] = [:]
     @Published var pendingSignature: SavedSignature?
+    /// A long job's label. `busyBlocking`: a modal overlay (the job replaces the document);
+    /// otherwise a small badge and the reader stays usable (exports work on a private copy).
     @Published var busy: String?
+    @Published var busyBlocking = true
     @Published var protected = false
     /// Stamp text chosen from annotationsConfig.stamps.
     @Published var stampLabel: String?
+    /// The AcroForm fields (`nexpdf_form_fields_json`), reloaded after every change.
+    @Published var formFields: [FormField] = []
+    /// Set by the page overlay when an unsigned signature field is tapped (field name).
+    @Published var signatureRequest: String?
+    /// A file ready for the share sheet.
+    @Published var shareItem: ShareItem?
 
     /// The file exactly as opened: signatures are verified over the original bytes.
     private(set) var openedBytes = Data()
-    private var undoStack: [Data] = []
-    private var redoStack: [Data] = []
     var renderCache = NSCache<NSString, UIImage>()
 
-    init() {
+    init(ui: NexUI) {
+        self.ui = ui
+        let files = ReaderFiles()
+        self.files = files
+        state = DocState(history: NexPdfEditHistory(directory: files.historyDir))
         applyConfig()
+        // An edited document is written to disk when the app goes to the background, so the
+        // edits survive the system ending the process (restored by `ContentView`).
+        backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification,
+                                                                    object: nil, queue: .main) { [weak self] _ in
+            let app = UIApplication.shared
+            var task = UIBackgroundTaskIdentifier.invalid
+            task = app.beginBackgroundTask(withName: "NexPdfReader.recovery") {
+                app.endBackgroundTask(task)
+                task = .invalid
+            }
+            Task { @MainActor in
+                await self?.saveRecovery()
+                if task != .invalid { app.endBackgroundTask(task) }
+            }
+        }
+    }
+
+    deinit {
+        if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
+        // Closed by the user (app in the foreground): the recovery copy is not needed any more.
+        // Torn down in the background (the system discarding the scene) it is what brings the
+        // edits back; it is deleted after `ReaderFiles.stateLifetime` if nobody does.
+        let files = self.files
+        DispatchQueue.main.async {
+            if UIApplication.shared.applicationState != .background { files.removeRecovery() }
+        }
+    }
+
+    private var backgroundObserver: NSObjectProtocol?
+
+    private func markModified() {
+        modified = true
+        editVersion += 1
+    }
+
+    // MARK: recovery
+
+    /// What the scene keeps to bring an edited document back after the process was ended.
+    struct Recovery: Codable, Equatable {
+        var id: String
+        var name: String
+        var page: Int
+        var mode: String
+
+        init(id: String, name: String, page: Int, mode: String) {
+            self.id = id; self.name = name; self.page = page; self.mode = mode
+        }
+
+        init?(_ json: String) {
+            guard !json.isEmpty, let r = try? JSONDecoder().decode(Recovery.self, from: Data(json.utf8)) else { return nil }
+            self = r
+        }
+
+        var json: String { (try? JSONEncoder().encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? "" }
+    }
+
+    /// The scene storage value for the current state: empty when there is nothing to recover.
+    var recoveryInfo: String {
+        guard hasDocument, modified else { return "" }
+        return Recovery(id: files.recoveryId, name: name, page: currentPage, mode: mode.rawValue).json
+    }
+
+    /// Writes the edited document to its recovery file (nothing to do when it is unchanged
+    /// since the last write; an unmodified document has none).
+    func saveRecovery() async {
+        guard hasDocument else { return }
+        guard modified else {
+            files.removeRecovery()
+            return
+        }
+        let version = editVersion
+        guard version != recoveryVersion, let data = await bytes() else { return }
+        let files = self.files
+        if await Self.offMain({ files.writeRecovery(data) }) { recoveryVersion = version }
+    }
+
+    /// The recovery copy `r` names, if it is still there.
+    nonisolated static func recoveryData(_ r: Recovery) async -> Data? {
+        guard let url = ReaderFiles.recoveryURL(r.id) else { return nil }
+        return await offMain { try? Data(contentsOf: url) }
     }
 
     /// Tool styles and night mode from the UI configuration.
     func applyConfig() {
         loadingStyles = true
-        for (k, _) in ANNOT_TOOLS where k != "Select" { styles[k] = NexUI.shared.initialStyle(k) }
+        for (k, _) in ANNOT_TOOLS where k != "Select" { styles[k] = ui.initialStyle(k) }
         loadingStyles = false
-        if let n = NexUI.shared.config.readerConfig?.nightMode { night = n }
-        if hasDocument && !NexUI.shared.modes.contains(mode) { mode = NexUI.shared.initialMode }
+        if let n = ui.config.readerConfig?.nightMode { night = n }
+        if hasDocument && !ui.modes.contains(mode) { mode = ui.initialMode }
     }
 
     var docInfo: [String: Any] { ["filename": name, "pageCount": pageCount, "canUndo": canUndo, "canRedo": canRedo] }
 
-    var hasDocument: Bool { doc != nil }
     var pageCount: Int { pageSizes.count }
+
+    // MARK: document access
+
+    /// Runs `work` with the current document on the document queue (ahead of queued renders).
+    func read<T>(_ work: @escaping (NexPdfDocument) throws -> T) async throws -> T {
+        try await worker.perform { [state] in
+            guard let d = state.doc else { throw ReaderError.noDocument }
+            return try work(d)
+        }
+    }
+
+    /// `read`, with the result delivered on the main thread.
+    func read<T>(_ work: @escaping (NexPdfDocument) throws -> T, done: @escaping (Result<T, Error>) -> Void) {
+        Task {
+            do { done(.success(try await read(work))) } catch { done(.failure(error)) }
+        }
+    }
+
+    /// The current PDF with every change applied.
+    func bytes() async -> Data? { try? await read { try $0.saveBytes() } }
+
+    /// Blocks until the bytes are ready (only for the synchronous public API).
+    func bytesBlocking() -> Data? {
+        try? worker.performSync { [state] in try state.doc?.saveBytes() } ?? nil
+    }
+
+    /// Runs `work` on a global queue.
+    nonisolated static func offMain<T>(_ work: @escaping () -> T) async -> T {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async { cont.resume(returning: work()) }
+        }
+    }
 
     // MARK: opening
 
@@ -201,39 +546,67 @@ final class DocModel: ObservableObject {
     /// error is reported as `.passwordNeeded`.
     enum OpenError: Error { case passwordNeeded, failed(String) }
 
-    func open(data: Data, name: String, password: String? = nil) throws {
-        let d: NexPdfDocument
+    /// Parses a file (any thread).
+    nonisolated static func openDocument(data: Data, password: String?) throws -> NexPdfDocument {
         do {
-            d = try queue.sync { try NexPdfDocument.open(data: data, password: password) }
+            return try NexPdfDocument.open(data: data, password: password)
         } catch let e as NexPdfError {
             let m = e.message.lowercased()
             if m.contains("password") || m.contains("encrypt") { throw OpenError.passwordNeeded }
             throw OpenError.failed(e.message)
         }
+    }
+
+    /// `restored`: the document is a recovery copy (already modified, written under that id).
+    func open(data: Data, name: String, password: String? = nil, restored: Recovery? = nil) async throws {
+        let r = await Self.offMain { Result { try Self.openDocument(data: data, password: password) } }
+        await adopt(try r.get(), data: data, name: name, password: password, restored: restored)
+    }
+
+    /// Shows an opened document; forgets the previous one and its history.
+    func adopt(_ d: NexPdfDocument, data: Data, name: String, password: String?, restored: Recovery? = nil) async {
         let office = data.starts(with: [0x50, 0x4B, 0x03, 0x04])
         // Pictures (JPEG, PNG, TIFF) are converted too: keep a .pdf name and no original bytes.
         let picture = data.starts(with: [0xFF, 0xD8, 0xFF]) || data.starts(with: [0x89, 0x50, 0x4E, 0x47])
             || data.starts(with: [0x49, 0x49, 0x2A, 0x00]) || data.starts(with: [0x4D, 0x4D, 0x00, 0x2A])
         let converted = office || picture
-        adopt(d, name: converted ? (name as NSString).deletingPathExtension + ".pdf" : name, original: converted ? nil : data)
-        if office { flash(t("office_converted")) }
-    }
-
-    private func adopt(_ d: NexPdfDocument, name: String, original: Data?) {
-        doc = d
-        self.name = name
-        openedBytes = original ?? ((try? queue.sync { try d.saveBytes() }) ?? Data())
-        undoStack.removeAll()
-        redoStack.removeAll()
-        updateUndo()
+        let info = await worker.run { [state] () -> (Int, Data, Bool) in
+            state.history.removeAll()
+            state.password = password
+            state.install(d)
+            let original = converted ? ((try? d.saveBytes()) ?? Data()) : data
+            let encrypted = ((try? d.securityJson()) ?? "").contains("\"encrypted\":true")
+            return (state.generation, original, encrypted)
+        }
+        generation = info.0
+        hasDocument = true
+        if let restored {
+            // Keep writing to the same recovery file; it already holds this state.
+            files.recoveryId = restored.id
+            markModified()
+            recoveryVersion = editVersion
+        } else {
+            // A different document: the previous one's recovery copy is not wanted any more.
+            if modified { files.removeRecovery() }
+            modified = false
+        }
+        self.name = converted ? (name as NSString).deletingPathExtension + ".pdf" : name
+        openedBytes = info.1
+        protected = info.2
+        canUndo = false
+        canRedo = false
         selectedAnnot = nil
         searchHits = []
         hitIndex = -1
         currentPage = 0
-        reloadGeometry()
-        protected = ((try? queue.sync { try d.securityJson() }) ?? "").contains("\"encrypted\":true")
-        mode = NexUI.shared.initialMode
-        NexUI.shared.emit(.documentLoaded, docInfo)
+        await reloadGeometry()
+        mode = restored.flatMap { Mode(rawValue: $0.mode) }.flatMap { ui.modes.contains($0) ? $0 : nil } ?? ui.initialMode
+        if let page = restored?.page, page > 0, page < pageCount {
+            currentPage = page
+            scrollRequest = page
+        }
+        ui.emit(.documentLoaded, docInfo)
+        if office { flash(t("office_converted")) }
     }
 
     /// Display geometry of `page` (a US Letter fallback while nothing is loaded).
@@ -241,42 +614,68 @@ final class DocModel: ObservableObject {
         pageGeometry[safe: page] ?? PageGeometry(size: pageSizes[safe: page] ?? CGSize(width: 612, height: 792))
     }
 
-    func reloadGeometry() {
-        guard let d = doc else { pageSizes = []; pageGeometry = []; return }
-        let geo: [PageGeometry] = queue.sync {
-            (0..<d.pages).map { i in (try? d.pageViewJson(pageIndex: i)).flatMap(PageGeometry.init(json:)) ?? PageGeometry(size: d.pageSize(i)) }
+    func reloadGeometry() async {
+        guard hasDocument else { pageSizes = []; pageGeometry = []; return }
+        let r = await worker.run { [state] () -> (Int, [PageGeometry], String?, Bool)? in
+            guard let d = state.doc else { return nil }
+            let geo = (0..<d.pages).map { i in
+                (try? d.pageViewJson(pageIndex: i)).flatMap(PageGeometry.init(json:)) ?? PageGeometry(size: d.pageSize(i))
+            }
+            // Undoing "Remove password" brings the encryption back.
+            let encrypted = ((try? d.securityJson()) ?? "").contains("\"encrypted\":true")
+            return (state.generation, geo, try? d.formFieldsJson(), encrypted)
         }
-        let sizes = geo.map(\.size)
-        pageGeometry = geo
+        guard let r, r.0 >= generation else { return }
+        generation = r.0
+        protected = r.3
+        let sizes = r.1.map(\.size)
+        pageGeometry = r.1
         pageSizes = sizes
         pageVersions = Array(repeating: (pageVersions.max() ?? 0) + 1, count: sizes.count)
         currentPage = min(currentPage, max(0, sizes.count - 1))
         renderCache.removeAllObjects()
-        refreshOverlays()
+        applyFormFields(r.2)
+        await loadOverlays(nil)
     }
 
     // MARK: editing
 
-    /// Runs an edit with undo. `page` nil = every page changed (or the page list did).
+    /// Runs an edit as one undoable step (`page` nil = every page changed, or the page list did)
+    /// and refreshes what the UI shows, whether it worked or not.
     @discardableResult
-    func mutate(page: Int?, _ op: @escaping (NexPdfDocument) throws -> Void) -> Bool {
-        guard let d = doc else { return false }
-        let result: Result<Data?, Error> = queue.sync {
-            let before = try? d.saveBytes()
-            do { try op(d); return .success(before) } catch { return .failure(error) }
-        }
-        switch result {
-        case .failure(let e):
-            report(e)
-            return false
-        case .success(let before):
-            if let before {
-                undoStack.append(before)
-                if undoStack.count > 25 { undoStack.removeFirst() }
-                redoStack.removeAll()
-            }
-            changed(page: page)
+    func edit(page: Int?, _ op: @escaping (NexPdfDocument) throws -> Void) async -> Bool {
+        guard hasDocument else { return false }
+        let (out, undo) = await worker.run { [state] in (state.apply(op), state.undoState) }
+        canUndo = undo.canUndo
+        canRedo = undo.canRedo
+        switch out {
+        case .applied(let gen, let count):
+            generation = max(generation, gen)
+            markModified()
+            await changed(page: page, count: count)
             return true
+        case .failed(let e, let restored):
+            report(e)
+            if let g = restored {
+                // Earlier steps were rolled back with the document: show it again everywhere.
+                generation = max(generation, g)
+                selectedAnnot = nil
+                await reloadGeometry()
+            } else {
+                // A rejected value (validation script, read-only): show the stored one again.
+                await reloadFormFields()
+                await loadOverlays(page)
+                if let page, page < pageVersions.count { pageVersions[page] += 1 }
+            }
+            return false
+        }
+    }
+
+    /// `edit` for button actions: `done` gets whether it worked, on the main thread.
+    func mutate(page: Int?, _ op: @escaping (NexPdfDocument) throws -> Void, then done: ((Bool) -> Void)? = nil) {
+        Task {
+            let ok = await edit(page: page, op)
+            done?(ok)
         }
     }
 
@@ -288,23 +687,27 @@ final class DocModel: ObservableObject {
         }
     }
 
-    private func changed(page: Int?) {
-        let count: Int = queue.sync { doc?.pages ?? 0 }
+    private func changed(page: Int?, count: Int) async {
         if let page, count == pageSizes.count {
             if page < pageVersions.count { pageVersions[page] += 1 }
-            refreshOverlays(page: page)
+            await reloadFormFields()
+            await loadOverlays(page)
         } else {
-            reloadGeometry()
+            await reloadGeometry()
         }
-        updateUndo()
-        NexUI.shared.emit(.documentChanged, docInfo)
+        ui.emit(.documentChanged, docInfo)
     }
 
     /// Forgets the snapshot of an edit that turned out to change nothing.
     func dropLastUndo() {
-        guard !undoStack.isEmpty else { return }
-        undoStack.removeLast()
-        updateUndo()
+        Task {
+            let undo = await worker.run { [state] () -> (canUndo: Bool, canRedo: Bool) in
+                state.history.dropLastUndo()
+                return state.undoState
+            }
+            canUndo = undo.canUndo
+            canRedo = undo.canRedo
+        }
     }
 
     func undo() { step(back: true) }
@@ -312,22 +715,53 @@ final class DocModel: ObservableObject {
 
     /// Moves one snapshot between the undo and redo stacks and restores it.
     private func step(back: Bool) {
-        guard let d = doc, let snapshot = back ? undoStack.popLast() : redoStack.popLast() else { flash(t("nothing")); return }
-        if let now = try? queue.sync(execute: { try d.saveBytes() }) {
-            if back { redoStack.append(now) } else { undoStack.append(now) }
+        guard hasDocument else { flash(t("nothing")); return }
+        Task {
+            let (out, undo) = await worker.run { [state] in (state.step(back: back), state.undoState) }
+            canUndo = undo.canUndo
+            canRedo = undo.canRedo
+            switch out {
+            case .nothing:
+                flash(t("nothing"))
+            case .failed(let e):
+                report(e)
+            case .done(let gen):
+                generation = max(generation, gen)
+                markModified()
+                selectedAnnot = nil
+                await reloadGeometry()
+                ui.emit(.documentChanged, docInfo)
+            }
         }
-        if let restored = try? queue.sync(execute: { try NexPdfDocument.open(data: snapshot) }) {
-            doc = restored
-            selectedAnnot = nil
-            reloadGeometry()
-        }
-        updateUndo()
-        NexUI.shared.emit(.documentChanged, docInfo)
     }
 
-    private func updateUndo() {
-        canUndo = !undoStack.isEmpty
-        canRedo = !redoStack.isEmpty
+    /// Replaces the document (OCR result, signed copy), the current one going to undo.
+    func replaceDocument(_ d: NexPdfDocument, pushUndo: Bool) async {
+        let (gen, undo) = await worker.run { [state] () -> (Int, (canUndo: Bool, canRedo: Bool)) in
+            if pushUndo, let now = try? state.doc?.saveBytes() { state.history.pushUndo(now) }
+            state.install(d)
+            return (state.generation, state.undoState)
+        }
+        generation = max(generation, gen)
+        markModified()
+        canUndo = undo.canUndo
+        canRedo = undo.canRedo
+        selectedAnnot = nil
+        await reloadGeometry()
+        ui.emit(.documentChanged, docInfo)
+    }
+
+    /// `replaceDocument` with saved bytes (opened with the session password).
+    func replaceDocument(data: Data, pushUndo: Bool) async -> Bool {
+        let opened = await worker.run { [state] in Result { try state.reopen(data) } }
+        switch opened {
+        case .success(let d):
+            await replaceDocument(d, pushUndo: pushUndo)
+            return true
+        case .failure(let e):
+            report(e)
+            return false
+        }
     }
 
     // MARK: tools
@@ -355,24 +789,41 @@ final class DocModel: ObservableObject {
 
     // MARK: overlays
 
+    /// Reloads the editable text blocks / annotation boxes the current tool shows.
     func refreshOverlays(page: Int? = nil) {
-        guard let d = doc else { return }
+        Task { await loadOverlays(page) }
+    }
+
+    func loadOverlays(_ page: Int?) async {
+        guard hasDocument else { return }
         let pages = page.map { [$0] } ?? Array(0..<pageSizes.count)
-        if mode == .content && contentTool == "edit" {
-            for p in pages { contentBlocks[p] = loadContent(d, p) }
-        } else if page == nil {
-            contentBlocks = [:]
+        let wantContent = mode == .content && contentTool == "edit"
+        let wantAnnots = mode == .annotations && annotTool == "Select"
+        if !wantContent && page == nil { contentBlocks = [:] }
+        if !wantAnnots && page == nil { annotBoxes = [:] }
+        guard wantContent || wantAnnots else { return }
+        let r = await worker.run { [state] () -> (Int, [Int: String], [Int: String]) in
+            var c: [Int: String] = [:], a: [Int: String] = [:]
+            if let d = state.doc {
+                for p in pages where p < d.pages {
+                    if wantContent { c[p] = try? d.pageContentJson(page: p) }
+                    if wantAnnots { a[p] = try? d.annotationsJson(pageIndex: p) }
+                }
+            }
+            return (state.generation, c, a)
         }
-        if mode == .annotations && annotTool == "Select" {
-            for p in pages { annotBoxes[p] = loadAnnots(d, p) }
-        } else if page == nil {
-            annotBoxes = [:]
+        guard r.0 == generation else { return }
+        // The tool may have changed while this ran.
+        if wantContent && mode == .content && contentTool == "edit" {
+            for p in pages { contentBlocks[p] = Self.parseContent(r.1[p]) }
+        }
+        if wantAnnots && mode == .annotations && annotTool == "Select" {
+            for p in pages { annotBoxes[p] = Self.parseAnnots(r.2[p]) }
         }
     }
 
-    private func loadContent(_ d: NexPdfDocument, _ p: Int) -> [PdfBox] {
-        guard let s = try? queue.sync(execute: { try d.pageContentJson(page: p) }),
-              let arr = NexPdf.json(s) as? [[String: Any]] else { return [] }
+    private static func parseContent(_ s: String?) -> [PdfBox] {
+        guard let s, let arr = NexPdf.json(s) as? [[String: Any]] else { return [] }
         return arr.compactMap { o in
             guard let r = o["rect"] as? [Double], r.count == 4, let id = o["id"] as? String else { return nil }
             var b = PdfBox(rect: CGRect(x: r[0], y: r[1], width: r[2] - r[0], height: r[3] - r[1]))
@@ -388,9 +839,8 @@ final class DocModel: ObservableObject {
         }
     }
 
-    func loadAnnots(_ d: NexPdfDocument, _ p: Int) -> [PdfBox] {
-        guard let s = try? queue.sync(execute: { try d.annotationsJson(pageIndex: p) }),
-              let arr = NexPdf.json(s) as? [[String: Any]] else { return [] }
+    private static func parseAnnots(_ s: String?) -> [PdfBox] {
+        guard let s, let arr = NexPdf.json(s) as? [[String: Any]] else { return [] }
         return arr.compactMap { o in
             guard let llx = o["llx"] as? Double, let lly = o["lly"] as? Double, let urx = o["urx"] as? Double, let ury = o["ury"] as? Double,
                   let num = o["num"] as? Int, let gen = o["gen"] as? Int else { return nil }
@@ -403,20 +853,96 @@ final class DocModel: ObservableObject {
         }
     }
 
+    // MARK: forms on the page
+
+    func reloadFormFields() async {
+        let r = await worker.run { [state] () -> (Int, String?) in (state.generation, state.doc.flatMap { try? $0.formFieldsJson() }) }
+        guard r.0 == generation else { return }
+        applyFormFields(r.1)
+    }
+
+    private func applyFormFields(_ s: String?) {
+        guard let s, let arr = NexPdf.json(s) as? [[String: Any]] else {
+            if !formFields.isEmpty { formFields = [] }
+            return
+        }
+        let fields = arr.compactMap(FormField.init(json:))
+        if fields != formFields { formFields = fields }
+    }
+
+    /// Fields are filled on the page in the viewer, and in Forms mode while no field tool is armed.
+    var formFillingEnabled: Bool {
+        hasDocument && !ui.readOnly && (mode == .viewer || (mode == .forms && formTool == nil))
+    }
+
+    /// The widgets on `page` the overlay shows: all but push buttons, read-only fields and signed
+    /// signature fields.
+    func formWidgets(on page: Int) -> [FormWidgetRef] {
+        formFields.flatMap { f in
+            f.isFillable
+                ? f.widgets.filter { $0.page == page && $0.rect.width > 0 && $0.rect.height > 0 }.map { FormWidgetRef(field: f, widget: $0) }
+                : []
+        }
+    }
+
+    /// Sets a field's value (`nexpdf_fill_form_field` runs its scripts and the form's
+    /// calculations), with undo, then re-renders every page that shows a field.
+    func fillField(_ f: FormField, value: String) {
+        formEdit(f) { d in _ = try d.fillFormField(name: f.name, value: value) }
+    }
+
+    /// Selects several options of a multi-select list box (through `nexpdf_import_form_json`).
+    func fillField(_ f: FormField, values: [String]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: [f.name: values]) else { return }
+        let json = String(decoding: data, as: UTF8.self)
+        formEdit(f) { d in
+            _ = try d.importFormJson(json: json)
+            _ = try? d.recalculateForms()
+        }
+    }
+
+    /// Shows a picture (RGBA pixels) in a signature field without signing it digitally.
+    func setSignatureAppearance(_ f: FormField, rgba: Data, width: Int, height: Int, then done: ((Bool) -> Void)? = nil) {
+        formEdit(f, done) { d in _ = try d.setSignatureAppearance(name: f.name, rgba: rgba, width: UInt32(width), height: UInt32(height)) }
+    }
+
+    private func formEdit(_ f: FormField, _ done: ((Bool) -> Void)? = nil, _ op: @escaping (NexPdfDocument) throws -> Void) {
+        // A second tap on the same field before the first change is shown would act on a stale value.
+        guard !pendingFields.contains(f.name) else { return }
+        pendingFields.insert(f.name)
+        Task {
+            let first = f.widgets.first?.page
+            let before = formFields
+            let ok = await edit(page: first, op)
+            if ok {
+                // Calculated fields may sit on other pages: re-render every page that shows a field.
+                let pages = Set((before + formFields).flatMap { $0.widgets.map(\.page) })
+                for p in pages where p != first && p < pageVersions.count { pageVersions[p] += 1 }
+            }
+            pendingFields.remove(f.name)
+            done?(ok)
+        }
+    }
+
     // MARK: search
 
     func search(_ q: String) {
-        guard let d = doc, !q.trimmingCharacters(in: .whitespaces).isEmpty else { searchHits = []; hitIndex = -1; return }
-        let s = (try? queue.sync { try d.searchJson(query: q) }) ?? "[]"
-        let arr = NexPdf.json(s) as? [[String: Any]] ?? []
-        searchHits = arr.compactMap { o in
-            guard let p = o["page"] as? Int, let llx = o["llx"] as? Double, let lly = o["lly"] as? Double,
-                  let urx = o["urx"] as? Double, let ury = o["ury"] as? Double else { return nil }
-            return (p, PdfBox(rect: CGRect(x: llx, y: lly, width: urx - llx, height: ury - lly), text: o["context"] as? String ?? ""))
+        searchToken += 1
+        let token = searchToken
+        guard hasDocument, !q.trimmingCharacters(in: .whitespaces).isEmpty else { searchHits = []; hitIndex = -1; return }
+        Task {
+            let s = (try? await read { try $0.searchJson(query: q) }) ?? "[]"
+            guard token == searchToken else { return }
+            let arr = NexPdf.json(s) as? [[String: Any]] ?? []
+            searchHits = arr.compactMap { o in
+                guard let p = o["page"] as? Int, let llx = o["llx"] as? Double, let lly = o["lly"] as? Double,
+                      let urx = o["urx"] as? Double, let ury = o["ury"] as? Double else { return nil }
+                return (p, PdfBox(rect: CGRect(x: llx, y: lly, width: urx - llx, height: ury - lly), text: o["context"] as? String ?? ""))
+            }
+            hitIndex = searchHits.isEmpty ? -1 : 0
+            if let first = searchHits.first { currentPage = first.page; scrollRequest = first.page }
+            if searchHits.isEmpty { flash(t("no_results")) }
         }
-        hitIndex = searchHits.isEmpty ? -1 : 0
-        if let first = searchHits.first { currentPage = first.page; scrollRequest = first.page }
-        if searchHits.isEmpty { flash(t("no_results")) }
     }
 
     func stepHit(_ delta: Int) {
@@ -432,20 +958,34 @@ final class DocModel: ObservableObject {
 
     func renderKey(_ page: Int, _ px: Int) -> NSString { "\(page)-\(pageVersions[safe: page] ?? 0)-\(px)" as NSString }
 
-    func render(page: Int, widthPx: Int, done: @escaping (UIImage?) -> Void) {
-        guard let d = doc, page < pageSizes.count else { done(nil); return }
+    /// Renders a page in the background lane. Returns the ticket that cancels it (nil when the
+    /// image came from the cache). A render is dropped when it reaches the front of the queue
+    /// if its ticket was cancelled, the document was replaced or the pages view went away.
+    @discardableResult
+    func render(page: Int, widthPx: Int, done: @escaping (UIImage?) -> Void) -> NexPdfTicket? {
+        guard hasDocument, page < pageSizes.count else { done(nil); return nil }
         let key = renderKey(page, widthPx)
-        if let img = renderCache.object(forKey: key) { done(img); return }
+        if let img = renderCache.object(forKey: key) { done(img); return nil }
         let dpi = max(48, min(300, Double(widthPx) * 72 / max(1, pageSizes[page].width)))
-        queue.async { [weak self] in
-            let png = try? d.renderPagePng(pageIndex: page, dpi: dpi)
+        let ticket = NexPdfTicket(), epoch = renderEpoch, gen = generation
+        worker.enqueue(.background, isLive: { [state] in
+            !ticket.isCancelled && !epoch.isCancelled && state.generation == gen
+        }) { [state, weak self] in
+            let png = try? state.doc?.renderPagePng(pageIndex: page, dpi: dpi)
             let img = png.flatMap { UIImage(data: $0) }
             DispatchQueue.main.async {
-                guard let self, self.doc === d else { return }
+                guard let self, !ticket.isCancelled, self.generation == gen else { return }
                 if let img { self.renderCache.setObject(img, forKey: key) }
                 done(img)
             }
         }
+        return ticket
+    }
+
+    /// Drops every queued render (the pages view went away).
+    func cancelRenders() {
+        renderEpoch.cancel()
+        renderEpoch = NexPdfTicket()
     }
 
     // MARK: misc
@@ -458,31 +998,73 @@ final class DocModel: ObservableObject {
         }
     }
 
-    func bytes() -> Data? { doc.flatMap { d in try? queue.sync { try d.saveBytes() } } }
-
     var baseName: String { (name as NSString).deletingPathExtension }
 
-    /// Runs `work` on the document queue and comes back on the main thread (long jobs: OCR, signing).
-    func background<T>(_ label: String, _ work: @escaping (NexPdfDocument) throws -> T, done: @escaping (Result<T, Error>) -> Void) {
-        guard let d = doc else { return }
+    /// Runs `work` on a private copy of the document, off the document queue, and comes back on
+    /// the main thread (exports, reflow, OCR, signing). Only taking the copy waits for the
+    /// queue, so renders and edits go on while it runs. `blocking` shows a modal overlay (for
+    /// jobs whose result replaces the document); otherwise a badge.
+    func background<T>(_ label: String, blocking: Bool = false, _ work: @escaping (NexPdfDocument) throws -> T,
+                       done: @escaping (Result<T, Error>) -> Void) {
+        guard hasDocument else { return }
+        busyToken += 1
+        let token = busyToken
         busy = label
-        queue.async {
-            let r = Result { try work(d) }
-            DispatchQueue.main.async { [weak self] in
-                self?.busy = nil
-                done(r)
+        busyBlocking = blocking
+        Task {
+            let r: Result<T, Error>
+            do {
+                let copy = try await worker.perform { [state] () -> NexPdfDocument in
+                    guard let d = state.doc else { throw ReaderError.noDocument }
+                    return try d.copy(password: state.password)
+                }
+                r = await Self.offMain { Result { try work(copy) } }
+            } catch {
+                r = .failure(error)
+            }
+            if busyToken == token { busy = nil }
+            done(r)
+        }
+    }
+
+    // MARK: sharing
+
+    /// Writes `data` under a safe file name in a directory of its own and opens the share sheet.
+    /// The directory goes when the sheet closes (and with the reader).
+    func share(_ data: Data, name: String) {
+        let files = self.files
+        Task {
+            let r: Result<ShareItem, Error> = await Self.offMain {
+                Result {
+                    let dir = try files.newShareDir()
+                    do {
+                        return ShareItem(url: try NexPdfSafeFile.write(data, named: name, in: dir, fallback: "document"), dir: dir)
+                    } catch {
+                        files.removeShareDir(dir)
+                        throw error
+                    }
+                }
+            }
+            switch r {
+            case .success(let item): shareItem = item
+            case .failure: flash(t("save_failed"))
             }
         }
     }
 
-    func setDocument(_ d: NexPdfDocument, pushUndo: Bool) {
-        if pushUndo, let now = bytes() {
-            undoStack.append(now)
-            redoStack.removeAll()
+    func shareFinished(_ item: ShareItem) { files.removeShareDir(item.dir) }
+
+    /// Writes the current PDF to a file in the caches directory for the host app (the reader is
+    /// closing). Nil when there is no document or it cannot be saved.
+    func exportForHost() async -> URL? {
+        guard let data = await bytes() else { return nil }
+        let name = self.name
+        return await Self.offMain {
+            let dir = (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory)
+                .appendingPathComponent("NexPdfReader/results", isDirectory: true)
+            guard let unique = try? NexPdfSafeFile.makeUniqueDirectory(in: dir) else { return nil }
+            return try? NexPdfSafeFile.write(data, named: name, in: unique, fallback: "document.pdf")
         }
-        doc = d
-        reloadGeometry()
-        updateUndo()
     }
 }
 

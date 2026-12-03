@@ -84,6 +84,12 @@ public enum NexPdf {
 
 /// A PDF document. Every function of the C SDK is a method (see Generated.swift); options are
 /// the same JSON as in the other SDKs. Not thread-safe: use one document from one queue at a time.
+///
+/// Ownership: `handle` is freed in `deinit`, so it is only passed to C from instance methods (or
+/// for a `NexPdfDocument` parameter), where the caller keeps the object alive for the whole call;
+/// the hand-written ones below also pin `self` with `withExtendedLifetime`. Byte arguments are
+/// copied into Swift arrays that live for the duration of the C call, and nothing keeps a pointer
+/// into them afterwards.
 public final class NexPdfDocument {
     let handle: OpaquePointer
 
@@ -100,6 +106,7 @@ public final class NexPdfDocument {
     /// CBZ comic, from bytes.
     public static func open(data: Data, password: String? = nil) throws -> NexPdfDocument {
         NexPdf.prepare()
+        // `bytes` outlives each call below; the engine copies what it keeps.
         let bytes = [UInt8](data)
         if ZipKind.isEbook(bytes) { return try adopt(nexpdf_open_ebook(bytes, bytes.count)) }
         if ZipKind.isZip(bytes) { return try adopt(nexpdf_open_office(bytes, bytes.count)) }
@@ -107,24 +114,40 @@ public final class NexPdfDocument {
         return try adopt(nexpdf_open_bytes(bytes, bytes.count))
     }
 
+    /// Opens bytes saved from a document that was opened with `password` (an undo snapshot, a
+    /// private copy, a signed copy): `saveBytes()` keeps the encryption, so the password is needed
+    /// again. Falls back to no password when the bytes are not encrypted (any more).
+    public static func reopen(data: Data, password: String?) throws -> NexPdfDocument {
+        guard let password, !password.isEmpty else { return try open(data: data) }
+        do {
+            return try open(data: data, password: password)
+        } catch {
+            if let plain = try? open(data: data) { return plain }
+            throw error
+        }
+    }
+
     public static func open(url: URL, password: String? = nil) throws -> NexPdfDocument {
         try open(data: Data(contentsOf: url), password: password)
     }
 
     /// Number of pages.
-    public var pages: Int { max(0, Int(nexpdf_page_count(handle))) }
+    public var pages: Int { withExtendedLifetime(self) { max(0, Int(nexpdf_page_count(handle))) } }
 
     #if canImport(CoreGraphics)
     /// Displayed page size in points: crop box (clipped to the media box), /Rotate and /UserUnit
     /// applied. To map between the page as shown and PDF user space use `pageViewJson(pageIndex:)`
     /// (its `to_display` matrix, or the inverse for taps).
     public func pageSize(_ page: Int) -> CGSize {
-        CGSize(width: nexpdf_page_width(handle, page), height: nexpdf_page_height(handle, page))
+        withExtendedLifetime(self) { CGSize(width: nexpdf_page_width(handle, page), height: nexpdf_page_height(handle, page)) }
     }
     #endif
 
-    /// An independent copy (for undo snapshots or background work).
-    public func copy() throws -> NexPdfDocument { try NexPdfDocument.open(data: saveBytes()) }
+    /// An independent copy (for undo snapshots or background work). Pass the password the
+    /// document was opened with: the saved bytes stay encrypted.
+    public func copy(password: String? = nil) throws -> NexPdfDocument {
+        try NexPdfDocument.reopen(data: saveBytes(), password: password)
+    }
 
     /// Writes the document to `url`.
     public func write(to url: URL) throws { try saveBytes().write(to: url, options: .atomic) }

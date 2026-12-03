@@ -351,6 +351,20 @@ public extension NexPdfDocument {
         let c3 = contents.map { strdup($0) } ?? nil; defer { free(c3) }
         return try NexPdf.checked(nexpdf_set_annotation_contents(handle, num, generation, c3))
     }
+    /// `nexpdf_set_annotation_flags`
+    @discardableResult
+    func setAnnotationFlags(num: UInt32, generation: UInt16, flagsJson: String? = nil) throws -> Int32 {
+        NexPdf.prepare()
+        let c3 = flagsJson.map { strdup($0) } ?? nil; defer { free(c3) }
+        return try NexPdf.checked(nexpdf_set_annotation_flags(handle, num, generation, c3))
+    }
+    /// `nexpdf_set_annotation_style`
+    @discardableResult
+    func setAnnotationStyle(num: UInt32, generation: UInt16, styleJson: String? = nil) throws -> Int32 {
+        NexPdf.prepare()
+        let c3 = styleJson.map { strdup($0) } ?? nil; defer { free(c3) }
+        return try NexPdf.checked(nexpdf_set_annotation_style(handle, num, generation, c3))
+    }
     /// `nexpdf_form_fields_json`
     func formFieldsJson() throws -> String {
         NexPdf.prepare()
@@ -674,6 +688,268 @@ public extension NexPdfDocument {
         let c7 = description.map { strdup($0) } ?? nil; defer { free(c7) }
         return try NexPdf.checked(nexpdf_add_file_attachment_annot(handle, pageIndex, x, y, c4, b5, b5.count, c6, c7))
     }
+    /// `nexpdf_template_docx_to_pdf`
+    static func templateDocxToPdf(templateBytes: Data, dataJson: String? = nil, optionsJson: String? = nil) throws -> NexPdfDocument {
+        NexPdf.prepare()
+        let b0 = [UInt8](templateBytes)
+        let c1 = dataJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        let c2 = optionsJson.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdfDocument.adopt(nexpdf_template_docx_to_pdf(b0, b0.count, c1, c2))
+    }
+    /// `nexpdf_template_html_to_pdf`
+    static func templateHtmlToPdf(htmlUtf8: String? = nil, dataJson: String? = nil, optionsJson: String? = nil) throws -> NexPdfDocument {
+        NexPdf.prepare()
+        let c0 = htmlUtf8.map { strdup($0) } ?? nil; defer { free(c0) }
+        let c1 = dataJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        let c2 = optionsJson.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdfDocument.adopt(nexpdf_template_html_to_pdf(c0, c1, c2))
+    }
+    /// `nexpdf_template_fill_pdf`
+    @discardableResult
+    func templateFillPdf(dataJson: String? = nil, optionsJson: String? = nil) throws -> Int32 {
+        NexPdf.prepare()
+        let c1 = dataJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        let c2 = optionsJson.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.checked(nexpdf_template_fill_pdf(handle, c1, c2))
+    }
+    /// `nexpdf_add_document_timestamp`
+    func addDocumentTimestamp(optionsJson: String? = nil) throws -> Data {
+        NexPdf.prepare()
+        let c1 = optionsJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeBytes(nexpdf_add_document_timestamp(handle, c1))
+    }
+    /// `nexpdf_prepare_document_timestamp`
+    func prepareDocumentTimestamp(optionsJson: String? = nil) throws -> Data {
+        NexPdf.prepare()
+        let c1 = optionsJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeBytes(nexpdf_prepare_document_timestamp(handle, c1))
+    }
+    /// `nexpdf_reply_to_annotation`
+    @discardableResult
+    func replyToAnnotation(pageIndex: Int, num: UInt32, generation: UInt16, author: String? = nil, text: String? = nil) throws -> Int32 {
+        NexPdf.prepare()
+        let c4 = author.map { strdup($0) } ?? nil; defer { free(c4) }
+        let c5 = text.map { strdup($0) } ?? nil; defer { free(c5) }
+        return try NexPdf.checked(nexpdf_reply_to_annotation(handle, pageIndex, num, generation, c4, c5))
+    }
+    /// `nexpdf_annotation_replies_json`
+    func annotationRepliesJson(pageIndex: Int, num: UInt32, generation: UInt16) throws -> String {
+        NexPdf.prepare()
+        return try NexPdf.takeString(nexpdf_annotation_replies_json(handle, pageIndex, num, generation))
+    }
+    /// `nexpdf_set_annotation_state`
+    @discardableResult
+    func setAnnotationState(pageIndex: Int, num: UInt32, generation: UInt16, author: String? = nil, state: String? = nil) throws -> Int32 {
+        NexPdf.prepare()
+        let c4 = author.map { strdup($0) } ?? nil; defer { free(c4) }
+        let c5 = state.map { strdup($0) } ?? nil; defer { free(c5) }
+        return try NexPdf.checked(nexpdf_set_annotation_state(handle, pageIndex, num, generation, c4, c5))
+    }
+    /// `nexpdf_extract_tables_json`
+    func extractTablesJson(pageIndex: Int32, optionsJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c2 = optionsJson.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.takeString(nexpdf_extract_tables_json(handle, pageIndex, c2))
+    }
+    /// `nexpdf_extract_key_values_json`
+    func extractKeyValuesJson(optionsJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c1 = optionsJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeString(nexpdf_extract_key_values_json(handle, c1))
+    }
+    /// `nexpdf_extraction_prompt_json`
+    func extractionPromptJson(schemaJson: String? = nil, optionsJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c1 = schemaJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        let c2 = optionsJson.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.takeString(nexpdf_extraction_prompt_json(handle, c1, c2))
+    }
+    /// `nexpdf_extraction_validate_json`
+    func extractionValidateJson(schemaJson: String? = nil, answerJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c1 = schemaJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        let c2 = answerJson.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.takeString(nexpdf_extraction_validate_json(handle, c1, c2))
+    }
+    /// `nexpdf_classify_document_json`
+    func classifyDocumentJson(labelsJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c1 = labelsJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeString(nexpdf_classify_document_json(handle, c1))
+    }
+    /// `nexpdf_xfa_info_json`
+    func xfaInfoJson() throws -> String {
+        NexPdf.prepare()
+        return try NexPdf.takeString(nexpdf_xfa_info_json(handle))
+    }
+    /// `nexpdf_xfa_export_data`
+    func xfaExportData(format: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c1 = format.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeString(nexpdf_xfa_export_data(handle, c1))
+    }
+    /// `nexpdf_xfa_import_data`
+    @discardableResult
+    func xfaImportData(data: String? = nil, format: String? = nil) throws -> Int32 {
+        NexPdf.prepare()
+        let c1 = data.map { strdup($0) } ?? nil; defer { free(c1) }
+        let c2 = format.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.checked(nexpdf_xfa_import_data(handle, c1, c2))
+    }
+    /// `nexpdf_xfa_to_acroform`
+    @discardableResult
+    func xfaToAcroform() throws -> Int32 {
+        NexPdf.prepare()
+        return try NexPdf.checked(nexpdf_xfa_to_acroform(handle))
+    }
+    /// `nexpdf_xfa_flatten`
+    @discardableResult
+    func xfaFlatten() throws -> Int32 {
+        NexPdf.prepare()
+        return try NexPdf.checked(nexpdf_xfa_flatten(handle))
+    }
+    /// `nexpdf_xfa_remove`
+    @discardableResult
+    func xfaRemove() throws -> Int32 {
+        NexPdf.prepare()
+        return try NexPdf.checked(nexpdf_xfa_remove(handle))
+    }
+    /// `nexpdf_xfa_to_acroform_json`
+    func xfaToAcroformJson(optionsJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c1 = optionsJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeString(nexpdf_xfa_to_acroform_json(handle, c1))
+    }
+    /// `nexpdf_xfa_run_scripts_json`
+    func xfaRunScriptsJson() throws -> String {
+        NexPdf.prepare()
+        return try NexPdf.takeString(nexpdf_xfa_run_scripts_json(handle))
+    }
+    /// `nexpdf_compare_text_json`
+    func compareTextJson(b: NexPdfDocument, optionsJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c2 = optionsJson.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.takeString(nexpdf_compare_text_json(handle, b.handle, c2))
+    }
+    /// `nexpdf_compare_annotate`
+    func compareAnnotate(b: NexPdfDocument, optionsJson: String? = nil) throws -> Data {
+        NexPdf.prepare()
+        let c2 = optionsJson.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.takeBytes(nexpdf_compare_annotate(handle, b.handle, c2))
+    }
+    /// `nexpdf_read_barcodes_json`
+    func readBarcodesJson(pageIndex: Int32, optionsJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c2 = optionsJson.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.takeString(nexpdf_read_barcodes_json(handle, pageIndex, c2))
+    }
+    /// `nexpdf_add_barcode`
+    @discardableResult
+    func addBarcode(pageIndex: Int, llx: Double, lly: Double, urx: Double, ury: Double, format: String? = nil, text: String? = nil) throws -> Int32 {
+        NexPdf.prepare()
+        let c6 = format.map { strdup($0) } ?? nil; defer { free(c6) }
+        let c7 = text.map { strdup($0) } ?? nil; defer { free(c7) }
+        return try NexPdf.checked(nexpdf_add_barcode(handle, pageIndex, llx, lly, urx, ury, c6, c7))
+    }
+    /// `nexpdf_sync_export_json`
+    func syncExportJson(sinceVersion: UInt64) throws -> String {
+        NexPdf.prepare()
+        return try NexPdf.takeString(nexpdf_sync_export_json(handle, sinceVersion))
+    }
+    /// `nexpdf_sync_export_local_json`
+    func syncExportLocalJson(sinceVersion: UInt64) throws -> String {
+        NexPdf.prepare()
+        return try NexPdf.takeString(nexpdf_sync_export_local_json(handle, sinceVersion))
+    }
+    /// `nexpdf_sync_apply_json`
+    func syncApplyJson(changesJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c1 = changesJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeString(nexpdf_sync_apply_json(handle, c1))
+    }
+    /// `nexpdf_sync_snapshot_json`
+    func syncSnapshotJson() throws -> String {
+        NexPdf.prepare()
+        return try NexPdf.takeString(nexpdf_sync_snapshot_json(handle))
+    }
+    /// `nexpdf_sync_set_client_id`
+    @discardableResult
+    func syncSetClientId(clientId: String? = nil) throws -> Int32 {
+        NexPdf.prepare()
+        let c1 = clientId.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.checked(nexpdf_sync_set_client_id(handle, c1))
+    }
+    /// `nexpdf_validate_pdfa_json`
+    func validatePdfaJson(level: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c1 = level.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeString(nexpdf_validate_pdfa_json(handle, c1))
+    }
+    /// `nexpdf_validate_pdfua_json`
+    func validatePdfuaJson() throws -> String {
+        NexPdf.prepare()
+        return try NexPdf.takeString(nexpdf_validate_pdfua_json(handle))
+    }
+    /// `nexpdf_convert_pdfa_level`
+    @discardableResult
+    func convertPdfaLevel(level: String? = nil) throws -> Int32 {
+        NexPdf.prepare()
+        let c1 = level.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.checked(nexpdf_convert_pdfa_level(handle, c1))
+    }
+    /// `nexpdf_page_words_json`
+    func pageWordsJson(pageIndex: Int, optionsJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c2 = optionsJson.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.takeString(nexpdf_page_words_json(handle, pageIndex, c2))
+    }
+    /// `nexpdf_add_barcode_ex`
+    @discardableResult
+    func addBarcodeEx(pageIndex: Int, llx: Double, lly: Double, urx: Double, ury: Double, format: String? = nil, text: String? = nil, optionsJson: String? = nil) throws -> Int32 {
+        NexPdf.prepare()
+        let c6 = format.map { strdup($0) } ?? nil; defer { free(c6) }
+        let c7 = text.map { strdup($0) } ?? nil; defer { free(c7) }
+        let c8 = optionsJson.map { strdup($0) } ?? nil; defer { free(c8) }
+        return try NexPdf.checked(nexpdf_add_barcode_ex(handle, pageIndex, llx, lly, urx, ury, c6, c7, c8))
+    }
+    /// `nexpdf_convert_pdfa_json`
+    func convertPdfaJson(level: String?, flattenDpi: Double, substituteFonts: Int32) throws -> String {
+        NexPdf.prepare()
+        let c1 = level.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeString(nexpdf_convert_pdfa_json(handle, c1, flattenDpi, substituteFonts))
+    }
+    /// `nexpdf_convert_pdfua_json`
+    func convertPdfuaJson(part: Int32, lang: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let c2 = lang.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.takeString(nexpdf_convert_pdfua_json(handle, part, c2))
+    }
+    /// `nexpdf_validate_pdfua_part_json`
+    func validatePdfuaPartJson(part: Int32) throws -> String {
+        NexPdf.prepare()
+        return try NexPdf.takeString(nexpdf_validate_pdfua_part_json(handle, part))
+    }
+    /// `nexpdf_open_xlsx_with_clock`
+    static func openXlsxWithClock(data: Data, clockUnixSeconds: Double) throws -> NexPdfDocument {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        return try NexPdfDocument.adopt(nexpdf_open_xlsx_with_clock(b0, b0.count, clockUnixSeconds))
+    }
+    /// `nexpdf_open_docx_with_options_json`
+    static func openDocxWithOptionsJson(data: Data, optionsJson: String? = nil) throws -> NexPdfDocument {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        let c1 = optionsJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdfDocument.adopt(nexpdf_open_docx_with_options_json(b0, b0.count, c1))
+    }
+    /// `nexpdf_set_signature_appearance`
+    @discardableResult
+    func setSignatureAppearance(name: String?, rgba: Data, width: UInt32, height: UInt32) throws -> Int32 {
+        NexPdf.prepare()
+        let c1 = name.map { strdup($0) } ?? nil; defer { free(c1) }
+        let b2 = [UInt8](rgba)
+        return try NexPdf.checked(nexpdf_set_signature_appearance(handle, c1, b2, b2.count, width, height))
+    }
 }
 
 public extension NexPdf {
@@ -716,6 +992,14 @@ public extension NexPdf {
         let b1 = [UInt8](cert)
         return try NexPdf.takeBytes(nexpdf_external_signature_data(b0, b0.count, b1, b1.count))
     }
+    /// `nexpdf_external_signature_data_with_options`
+    static func externalSignatureDataWithOptions(prepared: Data, cert: Data, optionsJson: String? = nil) throws -> Data {
+        NexPdf.prepare()
+        let b0 = [UInt8](prepared)
+        let b1 = [UInt8](cert)
+        let c2 = optionsJson.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.takeBytes(nexpdf_external_signature_data_with_options(b0, b0.count, b1, b1.count, c2))
+    }
     /// `nexpdf_complete_external_signature`
     static func completeExternalSignature(prepared: Data, cert: Data, signature: Data, algorithm: Int32, optionsJson: String? = nil) throws -> Data {
         NexPdf.prepare()
@@ -731,5 +1015,144 @@ public extension NexPdf {
         let b0 = [UInt8](data)
         let c1 = rootsPem.map { strdup($0) } ?? nil; defer { free(c1) }
         return try NexPdf.takeString(nexpdf_verify_signatures_with_roots_json(b0, b0.count, c1))
+    }
+    /// `nexpdf_template_docx_fill`
+    static func templateDocxFill(templateBytes: Data, dataJson: String? = nil) throws -> Data {
+        NexPdf.prepare()
+        let b0 = [UInt8](templateBytes)
+        let c1 = dataJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeBytes(nexpdf_template_docx_fill(b0, b0.count, c1))
+    }
+    /// `nexpdf_add_document_timestamp_bytes`
+    static func addDocumentTimestampBytes(data: Data, optionsJson: String? = nil) throws -> Data {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        let c1 = optionsJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeBytes(nexpdf_add_document_timestamp_bytes(b0, b0.count, c1))
+    }
+    /// `nexpdf_document_timestamp_request`
+    static func documentTimestampRequest(prepared: Data, hash: String? = nil) throws -> Data {
+        NexPdf.prepare()
+        let b0 = [UInt8](prepared)
+        let c1 = hash.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeBytes(nexpdf_document_timestamp_request(b0, b0.count, c1))
+    }
+    /// `nexpdf_complete_document_timestamp`
+    static func completeDocumentTimestamp(prepared: Data, token: Data) throws -> Data {
+        NexPdf.prepare()
+        let b0 = [UInt8](prepared)
+        let b1 = [UInt8](token)
+        return try NexPdf.takeBytes(nexpdf_complete_document_timestamp(b0, b0.count, b1, b1.count))
+    }
+    /// `nexpdf_register_fallback_font`
+    @discardableResult
+    static func registerFallbackFont(data: Data) throws -> Int32 {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        return try NexPdf.checked(nexpdf_register_fallback_font(b0, b0.count))
+    }
+    /// `nexpdf_read_barcodes_image_json`
+    static func readBarcodesImageJson(data: Data, optionsJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        let c1 = optionsJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeString(nexpdf_read_barcodes_image_json(b0, b0.count, c1))
+    }
+    /// `nexpdf_ocr_load_model`
+    @discardableResult
+    static func ocrLoadModel(optionsJson: String?, model: Data, dictionary: String? = nil) throws -> Int32 {
+        NexPdf.prepare()
+        let c0 = optionsJson.map { strdup($0) } ?? nil; defer { free(c0) }
+        let b1 = [UInt8](model)
+        let c2 = dictionary.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.checked(nexpdf_ocr_load_model(c0, b1, b1.count, c2))
+    }
+    /// `nexpdf_ocr_models_json`
+    static func ocrModelsJson() throws -> String {
+        NexPdf.prepare()
+        return try NexPdf.takeString(nexpdf_ocr_models_json())
+    }
+    /// `nexpdf_ocr_unload_models`
+    @discardableResult
+    static func ocrUnloadModels(languages: String? = nil) throws -> Int32 {
+        NexPdf.prepare()
+        let c0 = languages.map { strdup($0) } ?? nil; defer { free(c0) }
+        return try NexPdf.checked(nexpdf_ocr_unload_models(c0))
+    }
+    /// `nexpdf_signature_timestamp_request`
+    static func signatureTimestampRequest(data: Data, hash: String? = nil) throws -> Data {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        let c1 = hash.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeBytes(nexpdf_signature_timestamp_request(b0, b0.count, c1))
+    }
+    /// `nexpdf_add_signature_timestamp`
+    static func addSignatureTimestamp(data: Data, token: Data) throws -> Data {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        let b1 = [UInt8](token)
+        return try NexPdf.takeBytes(nexpdf_add_signature_timestamp(b0, b0.count, b1, b1.count))
+    }
+    /// `nexpdf_ltv_requests_json`
+    static func ltvRequestsJson(data: Data, responsesJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        let c1 = responsesJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeString(nexpdf_ltv_requests_json(b0, b0.count, c1))
+    }
+    /// `nexpdf_add_ltv_with_responses`
+    static func addLtvWithResponses(data: Data, responsesJson: String? = nil) throws -> Data {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        let c1 = responsesJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeBytes(nexpdf_add_ltv_with_responses(b0, b0.count, c1))
+    }
+    /// `nexpdf_template_docx_fill_with`
+    static func templateDocxFillWith(templateBytes: Data, dataJson: String? = nil, optionsJson: String? = nil) throws -> Data {
+        NexPdf.prepare()
+        let b0 = [UInt8](templateBytes)
+        let c1 = dataJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        let c2 = optionsJson.map { strdup($0) } ?? nil; defer { free(c2) }
+        return try NexPdf.takeBytes(nexpdf_template_docx_fill_with(b0, b0.count, c1, c2))
+    }
+    /// `nexpdf_validate_lta_json`
+    static func validateLtaJson(data: Data, trustRootsPem: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        let c1 = trustRootsPem.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeString(nexpdf_validate_lta_json(b0, b0.count, c1))
+    }
+    /// `nexpdf_register_substitute_font`
+    static func registerSubstituteFont(data: Data) throws -> String {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        return try NexPdf.takeString(nexpdf_register_substitute_font(b0, b0.count))
+    }
+    /// `nexpdf_xlsx_edit`
+    static func xlsxEdit(data: Data, editsJson: String? = nil) throws -> Data {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        let c1 = editsJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeBytes(nexpdf_xlsx_edit(b0, b0.count, c1))
+    }
+    /// `nexpdf_xlsx_cells_json`
+    static func xlsxCellsJson(data: Data, optionsJson: String? = nil) throws -> String {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        let c1 = optionsJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeString(nexpdf_xlsx_cells_json(b0, b0.count, c1))
+    }
+    /// `nexpdf_docx_edit`
+    static func docxEdit(data: Data, opsJson: String? = nil) throws -> Data {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        let c1 = opsJson.map { strdup($0) } ?? nil; defer { free(c1) }
+        return try NexPdf.takeBytes(nexpdf_docx_edit(b0, b0.count, c1))
+    }
+    /// `nexpdf_docx_paragraphs_json`
+    static func docxParagraphsJson(data: Data) throws -> String {
+        NexPdf.prepare()
+        let b0 = [UInt8](data)
+        return try NexPdf.takeString(nexpdf_docx_paragraphs_json(b0, b0.count))
     }
 }

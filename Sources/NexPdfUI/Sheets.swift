@@ -1,5 +1,5 @@
 #if os(iOS)
-import NexPdf
+@_spi(UI) import NexPdf
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
@@ -36,20 +36,13 @@ extension ContentView {
         case .note(let page, let rect, let existing): NoteSheet(model: model, page: page, rect: rect, existing: existing)
         case .freeText(let page, let rect, let kind): FreeTextSheet(model: model, page: page, rect: rect, kind: kind)
         case .annotStyle: StyleSheet(model: model)
-        case .share(let urls): ShareSheet(items: urls)
+        case .share(let item): ShareSheet(item: item) { model.shareFinished(item) }
+        case .fieldSignature(let name): AddSignatureSheet { px in applyFieldSignature(name, px) }
         }
     }
 
-    /// Writes `data` to a temporary file and opens the share sheet for it.
-    func share(_ data: Data, name: String) {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
-        do {
-            try data.write(to: url, options: .atomic)
-            present(.share([url]))
-        } catch {
-            model.flash(t("save_failed"))
-        }
-    }
+    /// Writes `data` to a temporary file (safe name, own directory) and opens the share sheet.
+    func share(_ data: Data, name: String) { model.share(data, name: name) }
 
     /// Shows a sheet, waiting for the current one to close first.
     func present(_ s: SheetKind) {
@@ -95,10 +88,35 @@ struct SheetScaffold<Content: View>: View {
     }
 }
 
+/// The system share sheet for one temporary file; `onDone` (which deletes the file's directory)
+/// runs once, when the activity finishes or the sheet goes away.
 struct ShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }
+    let item: ShareItem
+    let onDone: () -> Void
+
+    final class Coordinator {
+        let onDone: () -> Void
+        private var done = false
+        init(_ onDone: @escaping () -> Void) { self.onDone = onDone }
+        func finish() {
+            guard !done else { return }
+            done = true
+            onDone()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(onDone) }
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let vc = UIActivityViewController(activityItems: [item.url], applicationActivities: nil)
+        let c = context.coordinator
+        vc.completionWithItemsHandler = { _, _, _, _ in c.finish() }
+        return vc
+    }
+
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+
+    static func dismantleUIViewController(_ vc: UIActivityViewController, coordinator: Coordinator) { coordinator.finish() }
 }
 
 struct Row: View {
@@ -110,9 +128,10 @@ struct Row: View {
     /// Changes the document: hidden in read-only mode.
     var edits = false
     let action: () -> Void
+    @Environment(\.nexUI) private var ui
     var visible: Bool {
-        if let id = menuId, NexUI.shared.hidden("menu." + id) || (["open", "share"].contains(id) && NexUI.shared.hidden(id)) { return false }
-        return !(edits && NexUI.shared.readOnly)
+        if let id = menuId, ui.hidden("menu." + id) || (["open", "share"].contains(id) && ui.hidden(id)) { return false }
+        return !(edits && ui.readOnly)
     }
     var body: some View {
         if visible {
@@ -129,6 +148,7 @@ struct Row: View {
 struct MoreSheet: View {
     let host: ContentView
     var model: DocModel { host.model }
+    var ui: NexUI { model.ui }
 
     var body: some View {
         SheetScaffold(title: t("more")) {
@@ -136,7 +156,14 @@ struct MoreSheet: View {
                 Section {
                     Row(icon: "folder", title: t("open"), menuId: "open") { host.pick(.open) }
                     if model.hasDocument {
-                        Row(icon: "square.and.arrow.up", title: t("save_as"), menuId: "share") { if let d = model.bytes() { host.share(d, name: model.name) } }
+                        Row(icon: "square.and.arrow.up", title: t("save_as"), menuId: "share") {
+                            model.background(t("save_as")) { d in try d.saveBytes() } done: { r in
+                                switch r {
+                                case .success(let data): host.share(data, name: model.name)
+                                case .failure(let e): model.report(e); host.sheet = nil
+                                }
+                            }
+                        }
                         Row(icon: "info.circle", title: t("doc_info"), menuId: "info") { host.present(.info) }
                         Row(icon: "doc.text", title: t("properties"), menuId: "properties", edits: true) { host.present(.properties) }
                     }
@@ -173,23 +200,24 @@ struct MoreSheet: View {
                     Section {
                         Row(icon: "square.stack.3d.down.right", title: t("flatten"), menuId: "flatten", edits: true) {
                             host.ask(Confirm(title: t("flatten"), message: t("flatten_msg"), action: t("flatten")) {
-                                var n: Int32 = 0
-                                if model.mutate(page: nil, { d in n = try d.flattenAnnotations(pageIndex: -1); n += (try? d.flattenForms()) ?? 0 }) {
-                                    model.flash(t("flatten_done", Int(n)))
+                                let n = Box<Int32>(0)
+                                model.mutate(page: nil, { d in n.value = try d.flattenAnnotations(pageIndex: -1); n.value += (try? d.flattenForms()) ?? 0 }) { ok in
+                                    if ok { model.flash(t("flatten_done", Int(n.value))) }
                                 }
                             })
                         }
                         Row(icon: "speedometer", title: t("optimize"), menuId: "compress", edits: true) {
-                            var report = ""
-                            if model.mutate(page: nil, { d in report = try d.optimize() }) {
-                                let o = NexPdf.json(report) as? [String: Any] ?? [:]
+                            let report = Box("")
+                            model.mutate(page: nil, { d in report.value = try d.optimize() }) { ok in
+                                guard ok else { return }
+                                let o = NexPdf.json(report.value) as? [String: Any] ?? [:]
                                 model.flash(t("optimize_done", (o["streams_compressed"] as? Int) ?? 0, (o["objects_removed"] as? Int) ?? 0))
                             }
                             host.sheet = nil
                         }
                         Row(icon: "archivebox", title: t("pdfa"), menuId: "pdfa", edits: true) {
                             host.ask(Confirm(title: t("pdfa"), message: t("pdfa_msg"), action: t("apply")) {
-                                if model.mutate(page: nil, { d in _ = try d.convertPdfa() }) { model.flash(t("pdfa_done")) }
+                                model.mutate(page: nil, { d in _ = try d.convertPdfa() }) { ok in if ok { model.flash(t("pdfa_done")) } }
                             })
                         }
                     }
@@ -200,18 +228,18 @@ struct MoreSheet: View {
                         Row(icon: "text.badge.checkmark", title: t("export_xfdf"), menuId: "export") { export(ext: "xfdf") { Data(try $0.exportXfdf().utf8) } }
                     }
                 }
-                let custom = NexUI.shared.customItems("more")
+                let custom = ui.customItems("more")
                 if !custom.isEmpty {
                     Section {
                         ForEach(custom) { item in
                             Row(icon: NexUI.symbol(item.icon), title: item.title) {
                                 host.sheet = nil
-                                NexUI.shared.emit(.customItemTapped, ["id": item.id, "mode": model.mode.rawValue, "page": model.currentPage + 1])
+                                ui.emit(.customItemTapped, ["id": item.id, "mode": model.mode.rawValue, "page": model.currentPage + 1])
                             }
                         }
                     }
                 }
-                if !NexUI.shared.hidden("license") {
+                if !ui.hidden("license") {
                 Section(t("license_state")) {
                     let st = NexPdf.licenseStatus
                     Text(NexPdf.isLicensed("viewer") ? "\(st["licensee"] as? String ?? "NexPDF") · \(st["edition"] as? String ?? "")" : t("license_missing"))
@@ -309,9 +337,11 @@ struct PageEditorSheet: View {
         .disabled(needs && selected.isEmpty)
     }
 
+    /// One undoable step: when a page of the selection fails, the pages done before it are
+    /// put back too (`DocModel.edit`).
     func edit(_ pages: [Int]?, _ op: @escaping (NexPdfDocument) throws -> Void) {
-        if model.mutate(page: nil, op) {
-            if pages == nil { selected = [] }
+        model.mutate(page: nil, op) { ok in
+            if ok && pages == nil { selected = [] }
         }
     }
 
@@ -319,21 +349,20 @@ struct PageEditorSheet: View {
         let s = sel
         guard let first = s.first, let last = s.last, first + delta >= 0, last + delta < model.pageCount else { return }
         let order = delta < 0 ? s : s.reversed()
-        if model.mutate(page: nil, { d in for p in order { _ = try d.movePage(from: p, to: p + delta) } }) {
-            selected = Set(s.map { $0 + delta })
+        model.mutate(page: nil, { d in for p in order { _ = try d.movePage(from: p, to: p + delta) } }) { ok in
+            if ok { selected = Set(s.map { $0 + delta }) }
         }
     }
 
     func extract() {
-        guard let d = model.doc else { return }
         let idx = sel.map { UInt32($0) }
-        if let out = try? model.queue.sync(execute: { try d.extractPages(indices: idx).saveBytes() }) {
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent(model.baseName + "-pages.pdf")
-            try? out.write(to: url)
-            let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-            topController()?.present(vc, animated: true)
-        } else {
-            model.flash(t("action_failed"))
+        model.background(t("extract")) { d in try d.extractPages(indices: idx).saveBytes() } done: { r in
+            switch r {
+            case .success(let out):
+                dismiss()
+                model.share(out, name: model.baseName + "-pages.pdf")
+            case .failure: model.flash(t("action_failed"))
+            }
         }
     }
 
@@ -346,6 +375,7 @@ struct PageThumb: View {
     let version: Int
     @State private var image: UIImage?
     @State private var loaded = -1
+    @State private var ticket: NexPdfTicket?
 
     var body: some View {
         ZStack {
@@ -353,13 +383,20 @@ struct PageThumb: View {
             if let image { Image(uiImage: image).resizable().scaledToFit() }
         }
         .onAppear(perform: load)
+        .onDisappear {
+            // Scrolled out of the grid: drop the render if it has not started.
+            ticket?.cancel()
+            ticket = nil
+            loaded = -1
+        }
         .onChange(of: version) { _ in load() }
     }
 
     func load() {
         guard loaded != version else { return }
         loaded = version
-        model.render(page: page, widthPx: 260) { image = $0 }
+        ticket?.cancel()
+        ticket = model.render(page: page, widthPx: 260) { image = $0 }
     }
 }
 
@@ -405,10 +442,12 @@ struct BookmarksSheet: View {
     }
 
     func load() {
-        guard let d = model.doc, let s = try? model.queue.sync(execute: { try d.outlinesJson() }) else { return }
-        let any = NexPdf.json(s)
-        let arr = (any as? [[String: Any]]) ?? ((any as? [String: Any])?["children"] as? [[String: Any]]) ?? []
-        items = arr.map { Bookmark(title: $0["title"] as? String ?? "", page: $0["page"] as? Int ?? 0, raw: $0) }
+        model.read({ try $0.outlinesJson() }) { r in
+            guard case .success(let s) = r else { return }
+            let any = NexPdf.json(s)
+            let arr = (any as? [[String: Any]]) ?? ((any as? [String: Any])?["children"] as? [[String: Any]]) ?? []
+            items = arr.map { Bookmark(title: $0["title"] as? String ?? "", page: $0["page"] as? Int ?? 0, raw: $0) }
+        }
     }
 
     func save() {
@@ -438,7 +477,13 @@ struct AttachmentsSheet: View {
                     ForEach(items.indices, id: \.self) { i in
                         let name = items[i]["name"] as? String ?? "file"
                         Button {
-                            if let d = model.doc, let data = try? model.queue.sync(execute: { try d.attachmentData(name: name) }) { host.share(data, name: name) }
+                            // The name comes from the PDF: `share` keeps only a safe last path component.
+                            model.read({ try $0.attachmentData(name: name) }) { r in
+                                switch r {
+                                case .success(let data): host.share(data, name: name)
+                                case .failure(let e): model.report(e)
+                                }
+                            }
                         } label: {
                             HStack {
                                 Image(systemName: "doc")
@@ -449,18 +494,15 @@ struct AttachmentsSheet: View {
                         }
                     }
                     .onDelete { idx in
-                        for i in idx {
-                            let name = items[i]["name"] as? String ?? ""
-                            model.mutate(page: nil) { d in _ = try d.removeAttachment(name: name) }
-                        }
-                        load()
+                        let names = idx.map { items[$0]["name"] as? String ?? "" }
+                        model.mutate(page: nil, { d in for n in names { _ = try d.removeAttachment(name: n) } }) { _ in load() }
                     }
                     Button {
                         host.pick(.attachment) { url in
                             guard let data = try? Data(contentsOf: url) else { return }
                             let name = url.lastPathComponent
                             let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType
-                            if model.mutate(page: nil, { d in _ = try d.addAttachment(name: name, data: data, mime: mime) }) { model.flash(t("att_added")) }
+                            model.mutate(page: nil, { d in _ = try d.addAttachment(name: name, data: data, mime: mime) }) { ok in if ok { model.flash(t("att_added")) } }
                         }
                     } label: { Label(t("att_add"), systemImage: "plus") }
                 }
@@ -470,8 +512,9 @@ struct AttachmentsSheet: View {
     }
 
     func load() {
-        guard let d = model.doc, let s = try? model.queue.sync(execute: { try d.attachmentsJson() }) else { return }
-        items = NexPdf.json(s) as? [[String: Any]] ?? []
+        model.read({ try $0.attachmentsJson() }) { r in
+            if case .success(let s) = r { items = NexPdf.json(s) as? [[String: Any]] ?? [] }
+        }
     }
 }
 
@@ -479,6 +522,7 @@ struct AttachmentsSheet: View {
 
 struct InfoSheet: View {
     @ObservedObject var model: DocModel
+    @State private var memory: Int?
     var body: some View {
         SheetScaffold(title: t("doc_info")) {
             List {
@@ -488,9 +532,10 @@ struct InfoSheet: View {
                     LabeledRow(t("info_size"), String(format: "%.0f × %.0f pt (%.0f × %.0f mm)", s.width, s.height, s.width * 0.3528, s.height * 0.3528))
                 }
                 LabeledRow(t("info_engine"), "NexPDF \(NexPdf.version)")
-                LabeledRow(t("info_memory"), ByteCountFormatter.string(fromByteCount: Int64(model.doc.map { d in model.queue.sync { d.memoryUsageBytes() } } ?? 0), countStyle: .memory))
+                LabeledRow(t("info_memory"), memory.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .memory) } ?? "…")
                 LabeledRow(t("security"), model.protected ? "AES" : "—")
             }
+            .onAppear { model.read({ $0.memoryUsageBytes() }) { if case .success(let m) = $0 { memory = Int(m) } } }
         }
     }
 }
@@ -518,17 +563,19 @@ struct PropertiesSheet: View {
                 TextField(t("meta_keywords"), text: $keywords)
             }
             .onAppear {
-                guard let d = model.doc, let s = try? model.queue.sync(execute: { try d.metadataJson() }), let o = NexPdf.json(s) as? [String: Any] else { return }
-                title = o["title"] as? String ?? ""
-                author = o["author"] as? String ?? ""
-                subject = o["subject"] as? String ?? ""
-                keywords = o["keywords"] as? String ?? ""
+                model.read({ try $0.metadataJson() }) { r in
+                    guard case .success(let s) = r, let o = NexPdf.json(s) as? [String: Any] else { return }
+                    title = o["title"] as? String ?? ""
+                    author = o["author"] as? String ?? ""
+                    subject = o["subject"] as? String ?? ""
+                    keywords = o["keywords"] as? String ?? ""
+                }
             }
         }
     }
     func save() {
         let (a, b, c, d) = (title, author, subject, keywords)
-        if model.mutate(page: nil, { doc in _ = try doc.setMetadata(title: a, author: b, subject: c, keywords: d) }) { model.flash(t("saved")) }
+        model.mutate(page: nil, { doc in _ = try doc.setMetadata(title: a, author: b, subject: c, keywords: d) }) { ok in if ok { model.flash(t("saved")) } }
     }
 }
 
@@ -556,16 +603,17 @@ struct SecuritySheet: View {
         }
     }
     func save() {
-        guard let d = model.doc else { return }
         let p = pw
-        do {
-            let out: Data = try model.queue.sync {
-                let copy = try d.copy()
-                _ = try copy.encryptAes256(userPw: p, ownerPw: p + "-owner")
-                return try copy.saveBytes()
+        // `background` hands over a private copy (opened with the session password, if any).
+        model.background(t("security")) { copy -> Data in
+            _ = try copy.encryptAes256(userPw: p, ownerPw: p + "-owner")
+            return try copy.saveBytes()
+        } done: { r in
+            switch r {
+            case .success(let out): host.share(out, name: model.baseName + "-protected.pdf")
+            case .failure(let e): model.report(e)
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { host.share(out, name: model.baseName + "-protected.pdf") }
-        } catch { model.report(error) }
+        }
     }
 }
 
@@ -575,7 +623,8 @@ struct RemovePasswordSheet: View {
     var body: some View {
         SheetScaffold(title: t("pw_remove"), action: t("apply"), actionDisabled: pw.isEmpty, onAction: {
             let p = pw
-            if model.mutate(page: nil, { d in _ = try d.removePassword(password: p) }) {
+            model.mutate(page: nil, { d in _ = try d.removePassword(password: p) }) { ok in
+                guard ok else { return }
                 model.protected = false
                 model.flash(t("pw_removed"))
             }
@@ -667,18 +716,18 @@ struct DigitalSignSheet: View {
         }
         guard let json = (try? JSONSerialization.data(withJSONObject: o)).flatMap({ String(data: $0, encoding: .utf8) }) else { return }
         let c = cert, pw = certPassword, who = name.isEmpty ? certName : name
-        model.background(t("sign_working")) { d -> Data in
+        model.background(t("sign_working"), blocking: true) { d -> Data in
             if let c { return try d.signPkcs12(p12: c, password: pw, optionsJson: json) }
             return try d.signPkcs12(p12: Data(), password: nil, optionsJson: json)
         } done: { r in
             host.pendingCert = nil
             switch r {
             case .success(let signed):
-                if let nd = try? NexPdfDocument.open(data: signed) {
-                    model.setDocument(nd, pushUndo: true)
+                Task {
+                    // Reopened with the session password: a signed copy of an encrypted file is encrypted.
+                    if await model.replaceDocument(data: signed, pushUndo: true) { model.flash(t("sign_done", who)) }
+                    host.share(signed, name: model.baseName + "-signed.pdf")
                 }
-                model.flash(t("sign_done", who))
-                host.share(signed, name: model.baseName + "-signed.pdf")
             case .failure(let e): model.report(e)
             }
         }
@@ -713,10 +762,13 @@ struct SignaturesInfoSheet: View {
                 }
             }
             .onAppear {
-                let bytes = model.bytes() ?? model.openedBytes
-                let s = (try? NexPdf.verifySignaturesJson(data: bytes)) ?? "[]"
-                sigs = NexPdf.json(s) as? [[String: Any]] ?? []
-                loaded = true
+                let opened = model.openedBytes
+                Task {
+                    let bytes = await model.bytes() ?? opened
+                    let s = await DocModel.offMain { (try? NexPdf.verifySignaturesJson(data: bytes)) ?? "[]" }
+                    sigs = NexPdf.json(s) as? [[String: Any]] ?? []
+                    loaded = true
+                }
             }
         }
     }
@@ -747,7 +799,7 @@ struct WatermarkSheet: View {
     var body: some View {
         SheetScaffold(title: t("watermark"), action: t("apply"), actionDisabled: text.isEmpty, onAction: {
             let s = text
-            if model.mutate(page: nil, { d in _ = try d.addWatermark(text: s) }) { model.flash(t("watermark_done")) }
+            model.mutate(page: nil, { d in _ = try d.addWatermark(text: s) }) { ok in if ok { model.flash(t("watermark_done")) } }
         }) {
             Form { TextField(t("watermark_text"), text: $text) }
         }
@@ -829,34 +881,26 @@ struct OcrSheet: View {
     }
 
     func run() {
-        guard let d = model.doc else { return }
         var o: [String: Any] = ["engine": "builtin", "force": force]
         if current { o["pages"] = [model.currentPage] }
         let json = String(data: (try? JSONSerialization.data(withJSONObject: o)) ?? Data(), encoding: .utf8)
-        guard let before = model.bytes() else { return }
-        _ = d
-        // Recognition takes seconds per page: run on a copy, then swap it in with undo.
-        model.busy = t("ocr_working")
-        DispatchQueue.global(qos: .userInitiated).async {
-            let r: Result<(NexPdfDocument, String), Error> = Result {
-                let copy = try NexPdfDocument.open(data: before)
-                return (copy, try copy.ocr(optionsJson: json))
-            }
-            DispatchQueue.main.async {
-                model.busy = nil
-                switch r {
-                case .success(let (copy, report)):
-                    let o = NexPdf.json(report) as? [String: Any] ?? [:]
-                    let pages = o["pages"] as? Int ?? 0, words = o["words"] as? Int ?? 0, skipped = o["skipped"] as? Int ?? 0
-                    text = (o["text"] as? [Any])?.compactMap { ($0 as? String) ?? (($0 as? [String: Any])?["text"] as? String) }.joined(separator: "\n\n") ?? ""
-                    if pages == 0 && skipped > 0 {
-                        result = t("ocr_nothing", skipped)
-                    } else {
-                        result = t("ocr_done", words, pages)
-                        model.setDocument(copy, pushUndo: true)
-                    }
-                case .failure(let e): model.report(e)
+        // Recognition takes seconds per page: run on a private copy (opened with the session
+        // password), then swap it in with undo. Modal: edits made meanwhile would be lost.
+        model.background(t("ocr_working"), blocking: true) { copy -> (NexPdfDocument, String) in
+            (copy, try copy.ocr(optionsJson: json))
+        } done: { r in
+            switch r {
+            case .success(let (copy, report)):
+                let o = NexPdf.json(report) as? [String: Any] ?? [:]
+                let pages = o["pages"] as? Int ?? 0, words = o["words"] as? Int ?? 0, skipped = o["skipped"] as? Int ?? 0
+                text = (o["text"] as? [Any])?.compactMap { ($0 as? String) ?? (($0 as? [String: Any])?["text"] as? String) }.joined(separator: "\n\n") ?? ""
+                if pages == 0 && skipped > 0 {
+                    result = t("ocr_nothing", skipped)
+                } else {
+                    result = t("ocr_done", words, pages)
+                    Task { await model.replaceDocument(copy, pushUndo: true) }
                 }
+            case .failure(let e): model.report(e)
             }
         }
     }
@@ -890,12 +934,15 @@ struct MeasureSheet: View {
                         }
                     }
                     .onDelete { idx in
-                        for i in idx {
+                        let targets = idx.compactMap { i -> (Int, Int, Int)? in
                             let m = stored[i]
-                            guard let p = m["page"] as? Int, let num = m["num"] as? Int, let gen = m["gen"] as? Int else { continue }
-                            model.mutate(page: p) { d in _ = try d.removeAnnotation(pageIndex: p, num: UInt32(num), generation: UInt16(gen)) }
+                            guard let p = m["page"] as? Int, let num = m["num"] as? Int, let gen = m["gen"] as? Int else { return nil }
+                            return (p, num, gen)
                         }
-                        load()
+                        let page = Set(targets.map(\.0)).count == 1 ? targets.first?.0 : nil
+                        model.mutate(page: page, { d in
+                            for (p, num, gen) in targets { _ = try d.removeAnnotation(pageIndex: p, num: UInt32(num), generation: UInt16(gen)) }
+                        }) { _ in load() }
                     }
                 }
             }
@@ -912,8 +959,9 @@ struct MeasureSheet: View {
     }
 
     func load() {
-        guard let d = model.doc, let s = try? model.queue.sync(execute: { try d.measurementsJson() }) else { return }
-        stored = NexPdf.json(s) as? [[String: Any]] ?? []
+        model.read({ try $0.measurementsJson() }) { r in
+            if case .success(let s) = r { stored = NexPdf.json(s) as? [[String: Any]] ?? [] }
+        }
     }
 }
 
@@ -936,7 +984,7 @@ struct BackgroundSheet: View {
                 ForEach(colours, id: \.0) { c in
                     Button {
                         let json = "{\"color\":\"\(c.1)\",\"pages\":\(pagesJson)}"
-                        if model.mutate(page: page, { d in _ = try d.setPageBackground(optionsJson: json, rgb: Data(), width: 0, height: 0) }) { model.flash(t("bg_applied")) }
+                        model.mutate(page: page, { d in _ = try d.setPageBackground(optionsJson: json, rgb: Data(), width: 0, height: 0) }) { ok in if ok { model.flash(t("bg_applied")) } }
                         dismiss()
                     } label: {
                         HStack { RoundedRectangle(cornerRadius: 4).fill(Color(hex: c.1)).frame(width: 26, height: 26).overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.gray.opacity(0.4))); Text(t(c.0)).foregroundColor(.primary) }
@@ -947,12 +995,12 @@ struct BackgroundSheet: View {
                     host.pick(.backgroundImage) { url in
                         guard let data = try? Data(contentsOf: url), let img = UIImage(data: data), let px = rgbPixels(img, maxSide: 1400) else { model.flash(t("action_failed")); return }
                         let json = "{\"fit\":\"cover\",\"opacity\":1,\"pages\":\(pj)}"
-                        if model.mutate(page: pg, { d in _ = try d.setPageBackground(optionsJson: json, rgb: px.data, width: UInt32(px.w), height: UInt32(px.h)) }) { model.flash(t("bg_applied")) }
+                        model.mutate(page: pg, { d in _ = try d.setPageBackground(optionsJson: json, rgb: px.data, width: UInt32(px.w), height: UInt32(px.h)) }) { ok in if ok { model.flash(t("bg_applied")) } }
                     }
                 }
                 Row(icon: "xmark.circle", title: t("bg_remove"), tint: .red) {
                     let pj = pagesJson
-                    if model.mutate(page: page, { d in _ = try d.removePageBackground(pagesJson: pj) }) { model.flash(t("bg_removed")) }
+                    model.mutate(page: page, { d in _ = try d.removePageBackground(pagesJson: pj) }) { ok in if ok { model.flash(t("bg_removed")) } }
                     dismiss()
                 }
             }
@@ -974,18 +1022,18 @@ struct FormsSheet: View {
                 if fields.isEmpty { Text(t("no_fields")).foregroundColor(.secondary) }
                 ForEach(fields.indices, id: \.self) { i in fieldRow(fields[i]) }
                 Section(t("forms_data")) {
-                    Row(icon: "square.and.arrow.up", title: t("export_fdf")) { exp(ext: "fdf") { try $0.exportFormFdf(pdfName: model.name) } }
-                    Row(icon: "square.and.arrow.up", title: t("export_form_xfdf")) { exp(ext: "xfdf") { Data(try $0.exportFormXfdf(pdfName: model.name).utf8) } }
+                    Row(icon: "square.and.arrow.up", title: t("export_fdf")) { exp(ext: "fdf") { [name = model.name] in try $0.exportFormFdf(pdfName: name) } }
+                    Row(icon: "square.and.arrow.up", title: t("export_form_xfdf")) { exp(ext: "xfdf") { [name = model.name] in Data(try $0.exportFormXfdf(pdfName: name).utf8) } }
                     Row(icon: "square.and.arrow.up", title: t("export_json")) { exp(ext: "json") { Data(try $0.exportFormJson().utf8) } }
                     Row(icon: "square.and.arrow.down", title: t("import_form")) {
                         host.pick(.formData) { url in
                             guard let data = try? Data(contentsOf: url) else { return }
                             let ext = url.pathExtension.lowercased()
                             let s = String(decoding: data, as: UTF8.self)
-                            var n: Int32 = 0
-                            if model.mutate(page: nil, { d in
-                                n = ext == "fdf" ? try d.importFormFdf(data: data) : ext == "json" ? try d.importFormJson(json: s) : try d.importFormXfdf(xfdf: s)
-                            }) { model.flash(t("form_imported").replacingOccurrences(of: "{n}", with: "\(n)")) }
+                            let n = Box<Int32>(0)
+                            model.mutate(page: nil, { d in
+                                n.value = ext == "fdf" ? try d.importFormFdf(data: data) : ext == "json" ? try d.importFormJson(json: s) : try d.importFormXfdf(xfdf: s)
+                            }) { ok in if ok { model.flash(t("form_imported").replacingOccurrences(of: "{n}", with: "\(n.value)")) } }
                         }
                     }
                 }
@@ -997,12 +1045,19 @@ struct FormsSheet: View {
     @ViewBuilder func fieldRow(_ f: [String: Any]) -> some View {
         let name = f["name"] as? String ?? ""
         let kind = (f["kind"] as? String ?? f["type"] as? String ?? "text").lowercased()
-        let options = (f["options"] as? [Any])?.compactMap { ($0 as? String) ?? (($0 as? [String: Any])?["value"] as? String) } ?? []
         let binding = Binding(get: { values[name] ?? "" }, set: { values[name] = $0 })
-        if kind.contains("check") || kind.contains("radio") && options.isEmpty {
-            Toggle(name, isOn: Binding(get: { let v = values[name] ?? ""; return !v.isEmpty && v != "Off" }, set: { values[name] = $0 ? "Yes" : "Off" }))
-        } else if !options.isEmpty {
-            Picker(name, selection: binding) { ForEach(options, id: \.self) { Text($0).tag($0) } }
+        if kind == "radio" {
+            // A radio group takes the export value (on state) of the button to turn on, as on
+            // the page and in the Android reader; "Off" clears it.
+            let choices = Self.radioChoices(f)
+            Picker(name, selection: binding) {
+                Text("—").tag("Off")
+                ForEach(choices, id: \.value) { Text($0.text).tag($0.value) }
+            }
+        } else if kind.contains("check") {
+            Toggle(name, isOn: Binding(get: { values[name] == "true" }, set: { values[name] = $0 ? "true" : "false" }))
+        } else if let options = Self.choiceOptions(f), !options.isEmpty {
+            Picker(name, selection: binding) { ForEach(options, id: \.value) { Text($0.text).tag($0.value) } }
         } else if kind.contains("sig") {
             LabeledRow(name, t("signature"))
         } else {
@@ -1013,31 +1068,61 @@ struct FormsSheet: View {
         }
     }
 
+    /// The buttons of a radio group: each widget's export value, labelled with the field's
+    /// option text when the PDF gives one (`/Opt`), in widget order, without duplicates.
+    static func radioChoices(_ f: [String: Any]) -> [FormOption] {
+        let parsed = FormField(json: f)
+        var seen = Set<String>(), out: [FormOption] = []
+        for w in parsed?.widgets ?? [] {
+            guard let on = w.onState, on != "Off", seen.insert(on).inserted else { continue }
+            out.append(parsed?.options.first { $0.value == on } ?? FormOption(value: on, text: on))
+        }
+        return out
+    }
+
+    static func choiceOptions(_ f: [String: Any]) -> [FormOption]? {
+        FormField(json: f)?.options
+    }
+
     func load() {
-        guard let d = model.doc, let s = try? model.queue.sync(execute: { try d.formFieldsJson() }) else { return }
-        let any = NexPdf.json(s)
-        fields = (any as? [[String: Any]]) ?? ((any as? [String: Any])?["fields"] as? [[String: Any]]) ?? []
-        for f in fields {
-            if let n = f["name"] as? String { values[n] = (f["value"] as? String) ?? ((f["value"] as? Bool).map { $0 ? "Yes" : "Off" }) ?? "" }
+        model.read({ try $0.formFieldsJson() }) { r in
+            guard case .success(let s) = r else { return }
+            let any = NexPdf.json(s)
+            fields = (any as? [[String: Any]]) ?? ((any as? [String: Any])?["fields"] as? [[String: Any]]) ?? []
+            for f in fields {
+                if let n = f["name"] as? String { values[n] = Self.text(f) }
+            }
         }
     }
 
+    /// A field value as the row edits it: "true" / "false" for a check box, the on state or
+    /// "Off" for a radio group, the first selected option of a choice field.
+    static func text(_ f: [String: Any]) -> String {
+        let v = f["value"]
+        let kind = (f["kind"] as? String ?? "").lowercased()
+        if let b = v as? Bool { return b ? "true" : "false" }
+        if kind == "radio" { return (v as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Off" }
+        return (v as? String) ?? ((v as? [Any])?.first as? String) ?? ""
+    }
+
     func apply() {
-        let originals = Dictionary(fields.compactMap { f in (f["name"] as? String).map { ($0, (f["value"] as? String) ?? "") } }, uniquingKeysWith: { a, _ in a })
+        let originals = Dictionary(fields.compactMap { f in (f["name"] as? String).map { ($0, Self.text(f)) } }, uniquingKeysWith: { a, _ in a })
         let changed = values.filter { originals[$0.key] != $0.value }
         guard !changed.isEmpty else { return }
+        // One step: if a field refuses its value, the fields set before it are put back too.
         model.mutate(page: nil) { d in
-            for (k, v) in changed { _ = try d.fillFormField(name: k, value: v) }
+            for (k, v) in changed.sorted(by: { $0.key < $1.key }) { _ = try d.fillFormField(name: k, value: v) }
             _ = try? d.recalculateForms()
         }
     }
 
     func exp(ext: String, _ work: @escaping (NexPdfDocument) throws -> Data) {
-        guard let d = model.doc else { return }
-        do {
-            let data = try model.queue.sync { try work(d) }
-            host.share(data, name: model.baseName + "." + ext)
-        } catch { model.report(error) }
+        model.background(t("forms_data")) { d in try work(d) } done: { r in
+            switch r {
+            case .success(let data): host.share(data, name: model.baseName + "." + ext)
+            case .failure(let e): model.report(e)
+            }
+        }
     }
 }
 
@@ -1223,6 +1308,7 @@ struct FreeTextSheet: View {
 
 struct StyleSheet: View {
     @ObservedObject var model: DocModel
+    var ui: NexUI { model.ui }
     var tool: String { model.annotTool ?? "Ink" }
     var style: Binding<ToolStyle> {
         Binding(get: { model.styles[tool] ?? defaultStyle(tool) }, set: { model.styles[tool] = $0 })
@@ -1230,9 +1316,9 @@ struct StyleSheet: View {
     var body: some View {
         SheetScaffold(title: t("style")) {
             Form {
-                if !NexUI.shared.palette.isEmpty {
+                if !ui.palette.isEmpty {
                     HStack(spacing: 12) {
-                        ForEach(Array(NexUI.shared.palette.enumerated()), id: \.offset) { _, c in
+                        ForEach(Array(ui.palette.enumerated()), id: \.offset) { _, c in
                             Circle().fill(c).frame(width: 28, height: 28)
                                 .overlay(Circle().stroke(Color.primary.opacity(0.25)))
                                 .onTapGesture { style.wrappedValue.color = c }
@@ -1240,9 +1326,9 @@ struct StyleSheet: View {
                         }
                     }
                 }
-                if tool == "Stamp" && !NexUI.shared.stamps.isEmpty {
-                    Picker(t("Stamp"), selection: Binding(get: { model.stampLabel ?? NexUI.shared.stamps[0] }, set: { model.stampLabel = $0 })) {
-                        ForEach(NexUI.shared.stamps, id: \.self) { Text($0).tag($0) }
+                if tool == "Stamp" && !ui.stamps.isEmpty {
+                    Picker(t("Stamp"), selection: Binding(get: { model.stampLabel ?? ui.stamps[0] }, set: { model.stampLabel = $0 })) {
+                        ForEach(ui.stamps, id: \.self) { Text($0).tag($0) }
                     }
                 }
                 ColorPicker(t("color"), selection: style.color, supportsOpacity: false)

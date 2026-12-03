@@ -149,6 +149,7 @@ struct SignatureListSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var list = SignatureStore.load()
     @State private var drawing = false
+    @Environment(\.nexUI) private var ui
 
     var body: some View {
         NavigationView {
@@ -176,7 +177,8 @@ struct SignatureListSheet: View {
                     onPick(sig)
                     dismiss()
                 }
-                .accentColor(NexUI.shared.accent)
+                .environment(\.nexUI, ui)
+                .accentColor(ui.accent)
             }
         }
     }
